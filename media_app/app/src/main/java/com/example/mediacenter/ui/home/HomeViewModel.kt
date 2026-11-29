@@ -81,6 +81,10 @@ class HomeViewModel(
 
     private var initialFocusHandled = false
 
+    // 用户是否显式停在「继续观看」:selectedTab 的初始默认值也是 HomeContinueTabId,
+    // 不能把"尚未选定"当成"用户选了继续观看"(冷启动仍应落到第一个真实分类)。
+    private var continueTabSelected = false
+
     fun consumeInitialFocus(): Boolean {
         if (initialFocusHandled) return false
         initialFocusHandled = true
@@ -112,7 +116,8 @@ class HomeViewModel(
 
     init {
         restoreSnapshotThenLoad()
-        refreshWatchHistory()
+        // 观看历史不在 init 读:HomeScreen 在 RESUMED 时调 refreshWatchHistory(),
+        // 首帧紧跟着就会走到;init 再读一次等于启动时白做一遍 SP + JSON 解码。
         if (autoCheckUpdate) AppUpdateHolder.requestCheck()
     }
 
@@ -197,28 +202,6 @@ class HomeViewModel(
         }
     }
 
-    /** 继续观看直接播放前登记历史（IO 线程）。 */
-    fun registerPlayed(video: VideoSummary, page: Int) {
-        val context = MediaRepositoryHolder.applicationContext ?: return
-        val provider = repository.currentProvider
-        viewModelScope.launch {
-            withContext(Dispatchers.IO) {
-                WatchHistory.upsert(
-                    context,
-                    WatchEntry(
-                        videoId = video.id,
-                        provider = provider,
-                        title = video.title,
-                        thumbnailUrl = video.thumbnailUrl.orEmpty(),
-                        durationSeconds = video.durationSeconds ?: 0L,
-                        page = page,
-                    ),
-                )
-            }
-            refreshWatchHistory()
-        }
-    }
-
     /** 移除单条观看历史(包含断点位置),并刷新列表。 */
     fun removeWatchHistory(videoId: String) {
         val context = MediaRepositoryHolder.applicationContext ?: return
@@ -271,7 +254,10 @@ class HomeViewModel(
                     it.copy(providers = providers, currentProvider = repository.currentProvider)
                 }
                 val currentTab = _uiState.value.selectedTab
+                // 「继续观看」是本地伪分类,不在服务端分类列表里:用户主动停在上面时
+                // SWR 刷新/断网重试必须显式保留,否则会把正在看历史的用户踢回第一个真实分类。
                 val target = when {
+                    currentTab == HomeContinueTabId && continueTabSelected -> HomeContinueTabId
                     categories.any { it.id == currentTab } -> currentTab
                     categories.isNotEmpty() -> categories.first().id
                     else -> HomeContinueTabId
@@ -300,6 +286,8 @@ class HomeViewModel(
                             canLoadMore = false,
                             isLoading = false,
                             error = null,
+                            // 不走 loadCategory,这里自己清掉后台刷新失败标记。
+                            staleRefreshFailed = false,
                         )
                     }
                 }
@@ -307,7 +295,13 @@ class HomeViewModel(
                 if (e is CancellationException) throw e
                 AppLog.e("Home", "loadHome failed: ${e.message}", e)
                 // SWR 刷新失败且已有快照内容:保留内容,不弹全屏错误(用户仍能看/点)。
-                val hasContent = keepContent && _uiState.value.items.isNotEmpty()
+                // 「继续观看」是本地数据,分类已在屏时网络失败同样不打断,只记
+                // 后台刷新失败标记,网络恢复时 retry 会补拉分类。
+                val current = _uiState.value
+                val hasContent = keepContent && (
+                    current.items.isNotEmpty() ||
+                        (current.selectedTab == HomeContinueTabId && current.categories.isNotEmpty())
+                    )
                 _uiState.update {
                     if (hasContent) {
                         // 保留旧内容,但记住"后台刷新失败":网络恢复时自动重试,
@@ -330,6 +324,8 @@ class HomeViewModel(
 
     fun selectTab(tab: String) {
         val state = _uiState.value
+        // 放在早退之前:重复点击当前标签也算一次显式选择(含默认值态下点"继续观看")。
+        continueTabSelected = tab == HomeContinueTabId
         if (tab == state.selectedTab &&
             (tab == HomeContinueTabId || state.items.isNotEmpty() || state.isLoading)
         ) {
@@ -684,7 +680,10 @@ class HomeViewModel(
         val state = _uiState.value
         when {
             state.categories.isEmpty() -> loadHome()
-            state.selectedTab == HomeContinueTabId -> refreshWatchHistory()
+            // 本地历史直接刷新;后台 bootstrap 曾失败(staleRefreshFailed)时顺带重拉分类。
+            state.selectedTab == HomeContinueTabId -> {
+                if (state.staleRefreshFailed) loadHome(keepContent = true) else refreshWatchHistory()
+            }
             else -> loadCategory(state.selectedTab, force = true)
         }
     }
@@ -715,14 +714,20 @@ class HomeViewModel(
         return if (total > 0) loaded < total else loaded >= HomePageSize
     }
 
+    /** 超出容量时淘汰最久未刷新的分类(ConcurrentHashMap 的 key 顺序是随机的,不能按它淘汰)。 */
     private fun trimCache() {
-        while (categoryCache.size > MaxCategoryCacheEntries) {
-            categoryCache.keys.firstOrNull()?.let(categoryCache::remove)
-        }
+        val overflow = categoryCache.size - MaxCategoryCacheEntries
+        if (overflow <= 0) return
+        categoryCache.entries
+            .sortedBy { it.value.timestamp }
+            .take(overflow)
+            .forEach { categoryCache.remove(it.key) }
     }
 
     fun selectProvider(provider: String) {
         repository.setProvider(provider)
+        // 切源后 selectedTab 重置为默认值(继续观看),它不再代表用户的显式选择。
+        continueTabSelected = false
         categoryCache.clear()
         categoryPrefetchJob?.cancel()
         prefetchInFlight.clear()

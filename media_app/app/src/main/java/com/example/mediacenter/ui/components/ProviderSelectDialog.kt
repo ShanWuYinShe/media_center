@@ -13,6 +13,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Icon
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.material3.AlertDialog
 import androidx.compose.runtime.Composable
@@ -106,6 +107,7 @@ fun ProviderSelectDialog(
                         Text(
                             text = provider.name ?: provider.id,
                             color = TextPrimary,
+                            style = MaterialTheme.typography.labelLarge,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
                             // tv-material Button 内容 Row 不会横向撑满(见 TvDialogButton 注释),

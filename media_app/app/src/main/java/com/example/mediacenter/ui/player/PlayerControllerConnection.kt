@@ -14,6 +14,7 @@ import androidx.media3.session.SessionToken
 import java.util.concurrent.Executor
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.coroutines.resume
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.suspendCancellableCoroutine
 import com.example.mediacenter.log.AppLog
@@ -84,6 +85,10 @@ internal fun rememberPlaybackController(context: Context): PlaybackControllerSta
                 }
                 future.addListener(onReady, Executor { command -> command.run() })
             }
+        } catch (e: CancellationException) {
+            // 页面退出取消协程时必须继续抛:吞掉会走下面的 attempts++ 重连分支,
+            // 在已取消的页面里继续建 controller。
+            throw e
         } catch (e: Exception) {
             null
         }

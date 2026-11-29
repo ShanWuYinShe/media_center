@@ -3,6 +3,7 @@ package com.example.mediacenter.ui.components
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.requiredHeight
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Modifier
@@ -64,6 +65,9 @@ fun TvDialogButton(
         Text(
             text = label,
             color = if (enabled) TextPrimary else TextTertiary,
+            // 显式用项目 labelLarge(18sp):tv Button 内裸 Text 走 LocalTextStyle 默认值,
+            // 弹窗里会掉到 Material 默认 14sp,10ft 下明显偏小。
+            style = MaterialTheme.typography.labelLarge,
             textAlign = TextAlign.Center,
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,

@@ -48,6 +48,7 @@ import com.example.mediacenter.ui.theme.CardGray
 import com.example.mediacenter.ui.theme.ScreenHorizontalPadding
 import com.example.mediacenter.ui.theme.TextPrimary
 import com.example.mediacenter.ui.theme.TextSecondary
+import com.example.mediacenter.ui.theme.TextTertiary
 import com.example.mediacenter.ui.update.UpdateDialog
 import com.example.mediacenter.ui.update.UpdateDialogState
 import com.example.mediacenter.update.AppUpdateHolder
@@ -130,7 +131,8 @@ fun HomeScreen(
     var isActionFocused by remember { mutableStateOf(false) }
     var isGridFocused by remember { mutableStateOf(false) }
     BackHandler {
-        val now = System.currentTimeMillis()
+        // "再按一次退出"的间隔计时用单调时钟:墙钟校时跳变会让 2 秒窗口误判。
+        val now = android.os.SystemClock.elapsedRealtime()
         val hasContentOrTopBarFocus = isGridFocused || isTopBarFocused || isActionFocused
         val (result, updatedBackPressTime) = TvNavigationPolicy.evaluateHomeBack(
             hasContentOrTopBarFocus = hasContentOrTopBarFocus,
@@ -250,16 +252,34 @@ fun HomeScreen(
                     ),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
+                // 分类名可能很长(服务端标题):单行省略,数量与提示不被挤出屏幕;
+                // weight(fill = false) 让标题只占所需宽度,不把右侧文案推到最右边。
                 Text(
                     text = pageTitle,
                     color = TextPrimary,
                     style = MaterialTheme.typography.titleLarge,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f, fill = false),
                 )
                 if (countLabel.isNotBlank()) {
                     Text(
                         text = countLabel,
                         color = TextSecondary,
                         style = MaterialTheme.typography.bodyLarge,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.padding(start = 12.dp),
+                    )
+                }
+                // 继续观看的管理入口(长按卡片上的 MENU 键)是隐藏手势,这里明示。
+                if (showingContinue && continueEntries.isNotEmpty()) {
+                    Text(
+                        text = "按 MENU 键管理记录",
+                        color = TextTertiary,
+                        style = MaterialTheme.typography.bodySmall,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
                         modifier = Modifier.padding(start = 12.dp),
                     )
                 }
@@ -395,8 +415,9 @@ private fun WatchHistoryManageDialog(
     val restartFocus = remember { FocusRequester() }
     val cancelFocus = remember { FocusRequester() }
 
+    // 移除记录/从头播放都会丢进度,属破坏性操作:首焦点给「取消」,不会误触。
     LaunchedEffect(Unit) {
-        runCatching { removeFocus.requestFocus() }
+        runCatching { cancelFocus.requestFocus() }
     }
 
     AlertDialog(

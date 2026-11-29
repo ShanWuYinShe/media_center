@@ -27,6 +27,7 @@ import androidx.compose.ui.focus.focusProperties
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.focusRestorer
 import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import com.example.mediacenter.data.VideoSummary
 import com.example.mediacenter.ui.theme.AppleBlue
@@ -56,6 +57,9 @@ fun PagedVideoGrid(
     loadMoreFailed: Boolean,
     onRetryLoadMore: () -> Unit,
     modifier: Modifier = Modifier,
+    // 横向内容边距:默认取 TV overscan 安全区;外层容器已留边距的页面(搜索页)传 0,
+    // 否则会叠加成双重内边距,网格比标题/输入框窄一截。
+    horizontalContentPadding: Dp = ScreenHorizontalPadding,
     firstItemFocusRequester: FocusRequester? = null,
     firstItemUpFocusRequester: FocusRequester? = null,
     progressById: Map<String, Float> = emptyMap(),
@@ -129,8 +133,8 @@ fun PagedVideoGrid(
         columns = GridCells.Adaptive(VideoGridMinWidth),
         state = gridState,
         contentPadding = PaddingValues(
-            start = ScreenHorizontalPadding,
-            end = ScreenHorizontalPadding,
+            start = horizontalContentPadding,
+            end = horizontalContentPadding,
             bottom = 32.dp,
         ),
         horizontalArrangement = Arrangement.spacedBy(CardSpacing),

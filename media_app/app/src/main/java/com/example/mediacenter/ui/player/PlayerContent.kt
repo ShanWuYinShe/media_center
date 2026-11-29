@@ -69,6 +69,7 @@ import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.ui.PlayerView
 import coil.compose.AsyncImage
+import coil.request.ImageRequest
 import com.example.mediacenter.data.PlaybackPositionStore
 import com.example.mediacenter.log.AppLog
 import com.example.mediacenter.data.PlaybackResult
@@ -137,7 +138,12 @@ internal fun PlayerContent(
     // BackHandler 优先,故此处注册即获得优先级。
     // 错误层(playerError 全屏 / overlayError 盖层)替换了控制条渲染,此时
     // 收起控制条无任何视觉反馈:禁用本 handler,BACK 直接走兜底退出。
-    BackHandler(enabled = (showControls || seekHudVisible) && playerError == null && overlayError == null) {
+    // 组件连接失败(controllerState.failed)与连接中(controller == null)同理:
+    // 这两个早退分支根本不渲染控制条,否则第一次 BACK 会被吞掉、没有任何反应。
+    BackHandler(
+        enabled = (showControls || seekHudVisible) && playerError == null && overlayError == null &&
+            !controllerState.failed && controller != null,
+    ) {
         showControls = false
         seekHudVisible = false
         seekHudJob?.cancel()
@@ -559,7 +565,7 @@ internal fun PlayerContent(
             }
             // 暂停且最后一次遥控器操作已过刷新窗口:位置不会再变,停止轮询,
             // 避免暂停后无人观看时仍持续 2Hz 重组整个播放页。
-            if (!isPlaying && System.currentTimeMillis() - lastInteractionMs > PAUSED_REFRESH_WINDOW_MS) {
+            if (!isPlaying && android.os.SystemClock.elapsedRealtime() - lastInteractionMs > PAUSED_REFRESH_WINDOW_MS) {
                 break
             }
             delay(500)
@@ -648,19 +654,15 @@ internal fun PlayerContent(
     var lastSeekTimeMs by remember { mutableLongStateOf(0L) }
     var lastSeekDirection by remember { mutableIntStateOf(0) }
 
+    // 交互/节流计时一律用单调时钟 elapsedRealtime:墙钟会因 NTP 校时/时区跳变,
+    // 跳变时自动隐藏与节流窗口会瞬间失效或长时间不触发。
     fun revealControls() {
         showControls = true
-        lastInteractionMs = System.currentTimeMillis()
-    }
-
-    fun seekBy(deltaMs: Long) {
-        val target = (controller.currentPosition + deltaMs).coerceAtLeast(0L)
-        val duration = controller.duration
-        controller.seekTo(if (duration > 0) target.coerceAtMost(duration) else target)
+        lastInteractionMs = android.os.SystemClock.elapsedRealtime()
     }
 
     fun performSeek(forward: Boolean) {
-        val now = System.currentTimeMillis()
+        val now = android.os.SystemClock.elapsedRealtime()
         val currentPos = controller.currentPosition.coerceAtLeast(0L)
         val duration = controller.duration.coerceAtLeast(0L)
         val result = SeekStepCalculator.calculateStep(
@@ -698,8 +700,26 @@ internal fun PlayerContent(
         if (controller.isPlaying) controller.pause() else controller.play()
     }
 
+    // BACK/ESC 的决策统一走 TvNavigationPolicy(有单测):先收起控制层,再退出播放。
+    fun applyPlayerBack() {
+        val decision = TvNavigationPolicy.evaluatePlayerBack(
+            controlsVisible = showControls || seekHudVisible,
+            isErrorShowing = overlayError != null || playerError != null,
+        )
+        if (decision == TvNavigationPolicy.PlayerBackDecision.HIDE_CONTROLS_OVERLAY) {
+            showControls = false
+            seekHudVisible = false
+            seekHudJob?.cancel()
+            consecutiveSeekCount = 0
+            seekHudDeltaMs = 0L
+            seekHudTargetMs = 0L
+        } else {
+            onBack()
+        }
+    }
+
     fun switchEpisode(next: Boolean) {
-        val now = System.currentTimeMillis()
+        val now = android.os.SystemClock.elapsedRealtime()
         // 长按方向键会连发 KeyDown；700ms 内只切一次，避免连跳多集。
         if (now - lastEpisodeSwitchMs < EpisodeSwitchThrottleMs) return
         lastEpisodeSwitchMs = now
@@ -828,22 +848,14 @@ internal fun PlayerContent(
                         true
                     }
                     Key.Escape -> {
-                        if (down) {
-                            val decision = TvNavigationPolicy.evaluatePlayerBack(
-                                controlsVisible = showControls || seekHudVisible,
-                                isErrorShowing = overlayError != null || playerError != null,
-                            )
-                            if (decision == TvNavigationPolicy.PlayerBackDecision.HIDE_CONTROLS_OVERLAY) {
-                                showControls = false
-                                seekHudVisible = false
-                                seekHudJob?.cancel()
-                                consecutiveSeekCount = 0
-                                seekHudDeltaMs = 0L
-                                seekHudTargetMs = 0L
-                            } else {
-                                onBack()
-                            }
-                        }
+                        if (down) applyPlayerBack()
+                        true
+                    }
+                    // 遥控器 BACK 与系统 Activity 一致在抬起时触发:长按 BACK 的重复
+                    // KeyDown 不会把"收起控制层"连续推进成"退出播放";上面的 BackHandler
+                    // 仍作兜底(焦点不在本节点时按键到不了这里)。
+                    Key.Back -> {
+                        if (up) applyPlayerBack()
                         true
                     }
                     else -> false
@@ -865,8 +877,13 @@ internal fun PlayerContent(
         // 首帧前的封面层:播放器黑屏期间先显示详情封面,首帧渲染后淡出。
         // 不参与焦点/按键(上面叠了手势层,这里只做展示)。
         AnimatedVisibility(visible = showPoster && posterUrl != null, exit = fadeOut()) {
+            // 显式限制解码尺寸(1280×720):封面原图可达 4K,全尺寸解码在低端盒子上
+            // 既慢又占内存;1080p 屏幕上 720p 封面经 Crop 后差异不可见。
+            val posterModel = remember(posterUrl, context) {
+                ImageRequest.Builder(context).data(posterUrl).size(1280, 720).build()
+            }
             AsyncImage(
-                model = posterUrl,
+                model = posterModel,
                 contentDescription = null,
                 modifier = Modifier.fillMaxSize(),
                 contentScale = ContentScale.Crop,
@@ -984,7 +1001,8 @@ private fun PlaybackStateGlyph(
 ) {
     // 缓冲/首次加载时 media3 的 isPlaying 为 false(STATE_BUFFERING),旧实现会
     // 在缓冲期间常驻「暂停 ▶」圆盘并盖住缓冲转圈,像视频已暂停/需要按 OK。
-    var visible by remember { mutableStateOf(!isPlaying && !isBuffering) }
+    // 初值 false:进入播放页的首帧不发"已暂停"信号(状态回调到达后由 effect 决定)。
+    var visible by remember { mutableStateOf(false) }
     LaunchedEffect(isPlaying, isBuffering) {
         visible = !isPlaying && !isBuffering
         if (isPlaying) {
@@ -1000,7 +1018,12 @@ private fun PlaybackStateGlyph(
         exit = fadeOut(),
         // 读屏没有画面:中央暂停/播放图标必须有文字语义(旧实现 contentDescription=null)。
         modifier = modifier.semantics {
-            contentDescription = if (isPlaying) "播放中" else "已暂停"
+            // 缓冲时读屏不能念"已暂停":转圈期间 media3 的 isPlaying 为 false。
+            contentDescription = when {
+                isBuffering -> "缓冲中"
+                isPlaying -> "播放中"
+                else -> "已暂停"
+            }
         },
     ) {
         Box(

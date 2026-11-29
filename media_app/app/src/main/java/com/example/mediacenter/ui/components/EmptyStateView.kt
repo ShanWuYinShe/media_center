@@ -10,6 +10,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -88,7 +89,11 @@ fun EmptyStateView(
                 TvActionButton(
                     label = actionLabel,
                     onClick = onAction,
+                    // tv Button 会按最大约束撑宽:全屏 Box 里动作按钮会从左边缘贯到
+                    // 右边缘、焦点框贴边;限最大宽度,内容(TvActionButton 内 fillMaxWidth)
+                    // 仍居中。
                     modifier = Modifier
+                        .widthIn(max = 360.dp)
                         .focusRequester(resolvedFocus)
                         .then(
                             if (upFocusRequester != null) {

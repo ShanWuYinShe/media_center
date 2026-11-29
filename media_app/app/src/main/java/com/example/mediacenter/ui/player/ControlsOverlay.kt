@@ -1,5 +1,6 @@
 package com.example.mediacenter.ui.player
 
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.gestures.detectTapGestures
@@ -12,6 +13,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -24,21 +26,26 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusProperties
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Shadow
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.drawscope.rotate
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
-import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.foundation.layout.Arrangement as LayoutArrangement
@@ -56,6 +63,7 @@ import com.example.mediacenter.ui.theme.ScreenVerticalPadding
 import com.example.mediacenter.ui.theme.TextPrimary
 import com.example.mediacenter.ui.theme.TextSecondary
 import com.example.mediacenter.util.formatDuration
+import kotlinx.coroutines.delay
 
 private val OverlayTextShadow = Shadow(
     color = Color.Black.copy(alpha = 0.85f),
@@ -150,6 +158,7 @@ internal fun ControlsOverlay(
                         lineHeight = 28.sp,
                         fontWeight = FontWeight.Medium,
                         maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
                         style = LocalTextStyle.current.copy(shadow = OverlayTextShadow),
                     )
                 }
@@ -184,24 +193,26 @@ internal fun ControlsOverlay(
                 horizontalArrangement = Arrangement.Center,
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                KeyHint("←", "快退 10 秒")
+                KeyHint(KeyGlyph.Left, "快退")
                 Spacer(Modifier.width(20.dp))
-                KeyHint("→", "快进 10 秒")
+                KeyHint(KeyGlyph.Right, "快进")
                 if (hasPrevious) {
                     Spacer(Modifier.width(20.dp))
-                    KeyHint("↑", "上一集")
+                    KeyHint(KeyGlyph.Up, "上一集")
                 }
                 if (hasNext) {
                     Spacer(Modifier.width(20.dp))
-                    KeyHint("↓", "下一集")
+                    KeyHint(KeyGlyph.Down, "下一集")
                 }
                 Spacer(Modifier.width(20.dp))
-                KeyHint("OK", "播放/暂停")
+                KeyHint(KeyGlyph.Ok, "播放/暂停")
             }
             Spacer(Modifier.height(8.dp))
+            // 键帽文案只写方向(单次 10 秒、连按 10/20/30 秒加速由 HUD 实时显示),
+            // 不写死"10 秒"误导长按用户;说明行用文字指代按键,不用 Unicode 箭头。
             Text(
                 text = buildString {
-                    append("长按 ← → 连续快退/快进")
+                    append("左右键快退 / 快进，长按连续加速")
                     // 遥控器上 MENU 键与长按 OK 都能打开选集/清晰度弹窗,
                     // 提示里两个入口都写出来,避免用户不知道 MENU 可用。
                     if (hasOptions) {
@@ -214,7 +225,7 @@ internal fun ControlsOverlay(
                     }
                 },
                 color = TextSecondary,
-                fontSize = 13.sp,
+                fontSize = 14.sp,
                 style = LocalTextStyle.current.copy(shadow = OverlayTextShadow),
                 modifier = Modifier.align(Alignment.CenterHorizontally),
             )
@@ -273,8 +284,11 @@ private fun PlaybackProgress(positionMs: Long, durationMs: Long) {
     }
 }
 
+/** 键帽内的图形:四个方向箭头用 Canvas 绘制,OK 为文字。 */
+private enum class KeyGlyph { Left, Right, Up, Down, Ok }
+
 @Composable
-private fun KeyHint(key: String, label: String) {
+private fun KeyHint(glyph: KeyGlyph, label: String) {
     Row(verticalAlignment = Alignment.CenterVertically) {
         Box(
             modifier = Modifier
@@ -285,12 +299,16 @@ private fun KeyHint(key: String, label: String) {
                 .padding(horizontal = 6.dp),
             contentAlignment = Alignment.Center,
         ) {
-            Text(
-                text = key,
-                color = TextPrimary,
-                fontSize = 14.sp,
-                fontWeight = FontWeight.Bold,
-            )
+            if (glyph == KeyGlyph.Ok) {
+                Text(
+                    text = "OK",
+                    color = TextPrimary,
+                    fontSize = 14.sp,
+                    fontWeight = FontWeight.Bold,
+                )
+            } else {
+                KeyArrowGlyph(glyph, modifier = Modifier.size(14.dp))
+            }
         }
         Spacer(Modifier.width(7.dp))
         Text(
@@ -300,6 +318,36 @@ private fun KeyHint(key: String, label: String) {
             fontWeight = FontWeight.Medium,
             style = LocalTextStyle.current.copy(shadow = OverlayTextShadow),
         )
+    }
+}
+
+/**
+ * 键帽箭头:Canvas 画"杆 + 箭头头"。不用 Unicode 箭头字形——不同 TV 字体 fallback
+ * 下粗细/基线不一致,颜色也无法随状态变化(项目约定:图标不自绘成文字)。
+ */
+@Composable
+private fun KeyArrowGlyph(glyph: KeyGlyph, modifier: Modifier = Modifier, color: Color = TextPrimary) {
+    Canvas(modifier = modifier.size(14.dp)) {
+        val w = size.width
+        val h = size.height
+        // 以向右箭头为基准绘制,再按方向旋转。
+        rotate(
+            degrees = when (glyph) {
+                KeyGlyph.Right -> 0f
+                KeyGlyph.Down -> 90f
+                KeyGlyph.Left -> 180f
+                KeyGlyph.Up -> -90f
+                KeyGlyph.Ok -> 0f
+            },
+        ) {
+            val y = h / 2f
+            val stroke = 2.dp.toPx()
+            val tipX = w * 0.9f
+            val baseX = w * 0.52f
+            drawLine(color, Offset(w * 0.1f, y), Offset(tipX, y), strokeWidth = stroke, cap = StrokeCap.Round)
+            drawLine(color, Offset(tipX, y), Offset(baseX, h * 0.16f), strokeWidth = stroke, cap = StrokeCap.Round)
+            drawLine(color, Offset(tipX, y), Offset(baseX, h * 0.84f), strokeWidth = stroke, cap = StrokeCap.Round)
+        }
     }
 }
 
@@ -320,6 +368,14 @@ internal fun PlaybackOptionsDialog(
     val pagesState = rememberLazyListState()
     val hasEpisodes = pages.totalPages > 1
     val hasQualities = qualities.size > 1
+    // 长按 OK 弹出本弹窗时,同一次按压的 KeyUp 会落到弹窗内刚获得焦点的 chip 上,
+    // 被 tv Button 当作一次点击(误选当前集/清晰度并立刻关闭)。进入后短暂"未就绪",
+    // 忽略这段时间内的点击。
+    var armed by remember { mutableStateOf(false) }
+    LaunchedEffect(Unit) {
+        delay(OPTIONS_DIALOG_ARM_DELAY_MS)
+        armed = true
+    }
     LaunchedEffect(Unit) {
         if (hasEpisodes) {
             runCatching { pagesState.scrollToItem(pages.currentPage) }
@@ -362,6 +418,7 @@ internal fun PlaybackOptionsDialog(
                                 label = episodeDisplayTitle(index, pageTitle),
                                 selected = index == pages.currentPage,
                                 onClick = {
+                                    if (!armed) return@TvChip
                                     onSelectPage(index)
                                     onDismiss()
                                 },
@@ -399,6 +456,7 @@ internal fun PlaybackOptionsDialog(
                                 label = quality.label,
                                 selected = quality.qn == currentQn,
                                 onClick = {
+                                    if (!armed) return@TvChip
                                     onSelectQuality(quality.qn)
                                     onDismiss()
                                 },
@@ -418,7 +476,7 @@ internal fun PlaybackOptionsDialog(
         confirmButton = {
             TvDialogButton(
                 label = "关闭",
-                onClick = onDismiss,
+                onClick = { if (armed) onDismiss() },
                 modifier = Modifier
                     .focusRequester(closeButtonFocus)
                     .focusProperties {
@@ -429,3 +487,6 @@ internal fun PlaybackOptionsDialog(
         containerColor = CardGray,
     )
 }
+
+/** 弹窗进入后忽略点击的窗口:覆盖一次遥控器 KeyUp 的时长。 */
+private const val OPTIONS_DIALOG_ARM_DELAY_MS = 300L
