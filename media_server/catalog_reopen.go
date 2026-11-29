@@ -74,11 +74,14 @@ func (s *mediaServer) setCatalogFailed(err error) {
 // 进程退出即停止;重开成功前公开端点一直返回 503(可重试),不会被客户端
 // 当成"空目录"缓存。
 func (s *mediaServer) startCatalogReopenLoop(path string) {
+	// 退避序列在起协程前拷贝一次:协程只读自己的副本,不再触碰包级变量
+	// (测试会在 Cleanup 里改写它,协程若继续读会构成数据竞争)。
+	delays := catalogReopenDelays
 	go func() {
 		for attempt := 0; ; attempt++ {
-			delay := catalogReopenDelays[len(catalogReopenDelays)-1]
-			if attempt < len(catalogReopenDelays) {
-				delay = catalogReopenDelays[attempt]
+			delay := delays[len(delays)-1]
+			if attempt < len(delays) {
+				delay = delays[attempt]
 			}
 			time.Sleep(delay)
 			catalog, err := OpenCatalog(path)

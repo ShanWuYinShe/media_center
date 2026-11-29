@@ -130,28 +130,6 @@ internal fun PlayerContent(
     var seekHudTargetMs by remember { mutableLongStateOf(0L) }
     var consecutiveSeekCount by remember { mutableIntStateOf(0) }
     var seekHudJob by remember { mutableStateOf<Job?>(null) }
-    // 最近一次 Up/Down 切集时间：遥控器长按方向键会连发 KeyDown，
-    // 不做节流会在几百毫秒内连跳好几集（老人误按率更高）。
-    var lastEpisodeSwitchMs by remember { mutableLongStateOf(0L) }
-    // BACK 先收起控制条,再退播放页(标准视频播放器行为);收起状态由
-    // PlayerScreen 的 BackHandler 兜底退出。Compose 中后注册的可用
-    // BackHandler 优先,故此处注册即获得优先级。
-    // 错误层(playerError 全屏 / overlayError 盖层)替换了控制条渲染,此时
-    // 收起控制条无任何视觉反馈:禁用本 handler,BACK 直接走兜底退出。
-    // 组件连接失败(controllerState.failed)与连接中(controller == null)同理:
-    // 这两个早退分支根本不渲染控制条,否则第一次 BACK 会被吞掉、没有任何反应。
-    BackHandler(
-        enabled = (showControls || seekHudVisible) && playerError == null && overlayError == null &&
-            !controllerState.failed && controller != null,
-    ) {
-        showControls = false
-        seekHudVisible = false
-        seekHudJob?.cancel()
-        consecutiveSeekCount = 0
-        seekHudDeltaMs = 0L
-        seekHudTargetMs = 0L
-    }
-    var isPlaying by remember { mutableStateOf(false) }
     // 缓冲中提示：卡顿不再表现为“画面冻住不知道在干嘛”
     var isBuffering by remember { mutableStateOf(false) }
     // 首帧封面:进入播放页的首次加载显示,首帧渲染后淡出。
@@ -216,6 +194,29 @@ internal fun PlayerContent(
     // 覆盖服务启动竞态/瞬时故障,避免用户只能返回重进。
     val controllerState = rememberPlaybackController(context)
     val controller = controllerState.controller
+    // 最近一次 Up/Down 切集时间：遥控器长按方向键会连发 KeyDown，
+    // 不做节流会在几百毫秒内连跳好几集（老人误按率更高）。
+    var lastEpisodeSwitchMs by remember { mutableLongStateOf(0L) }
+    // BACK 先收起控制条,再退播放页(标准视频播放器行为);收起状态由
+    // PlayerScreen 的 BackHandler 兜底退出。Compose 中后注册的可用
+    // BackHandler 优先,故此处注册即获得优先级。
+    // 错误层(playerError 全屏 / overlayError 盖层)替换了控制条渲染,此时
+    // 收起控制条无任何视觉反馈:禁用本 handler,BACK 直接走兜底退出。
+    // 组件连接失败(controllerState.failed)与连接中(controller == null)同理:
+    // 这两个早退分支根本不渲染控制条,否则第一次 BACK 会被吞掉、没有任何反应。
+    BackHandler(
+        enabled = (showControls || seekHudVisible) && playerError == null && overlayError == null &&
+            !controllerState.failed && controller != null,
+    ) {
+        showControls = false
+        seekHudVisible = false
+        seekHudJob?.cancel()
+        consecutiveSeekCount = 0
+        seekHudDeltaMs = 0L
+        seekHudTargetMs = 0L
+    }
+
+    var isPlaying by remember { mutableStateOf(false) }
     // listener 与页面级 onDispose 在 remember/DisposableEffect 中跨组合存活,
     // 直接捕获 controller 会永远拿到首次组合的 null。用 State 读取最新实例。
     val currentController by rememberUpdatedState(controller)
