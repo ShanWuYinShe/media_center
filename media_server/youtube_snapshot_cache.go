@@ -305,12 +305,42 @@ type youtubeWarmEntry struct {
 	nextAt   time.Time
 }
 
+// youtubeWarmConcurrency 是预热同时打上游的目标数上限,与 vod_extractor 的
+// yt-dlp 并发槽(2)对齐:串行预热一个超时就要等 40s 才轮到下一个,并行超过
+// 槽位又只会让用户请求在 extractor 排队。
+const youtubeWarmConcurrency = 2
+
+// warmYouTubeTarget 刷新一个目标,返回下一次刷新应等待的时长。预热与用户路径
+// 共用熔断器:熔断打开时不打上游(否则故障期间预热会继续占槽、消耗 cookies
+// 寿命),基础设施类失败同样计入熔断,成功则关闭。
+func (s *mediaServer) warmYouTubeTarget(ctx context.Context, target youtubeWarmTarget, interval time.Duration) (time.Duration, error) {
+	if ok, retryAfter := s.youtubeCircuit().allow(time.Now()); !ok {
+		// 熔断打开/半开探测在途:等冷却(或探测)结束再试,至少一个调度粒度。
+		return max(retryAfter, youtubeWarmTick), nil
+	}
+	var err error
+	if target.category.ID != "" {
+		_, err = s.refreshYouTubeCategory(ctx, target.category)
+	} else {
+		_, err = s.refreshYouTubeSearch(ctx, target.query)
+	}
+	if err != nil {
+		if classifyYouTubeFailure(err) == youtubeFailureInfra {
+			s.youtubeCircuit().recordInfraFailure(youtubeFailureLabel(err), time.Now())
+		}
+		return youtubeWarmRetryDelay, err
+	}
+	s.youtubeCircuit().recordSuccess()
+	return interval, nil
+}
+
 // startYouTubeCacheWarmer 后台按 TTL 60% 的节奏强制刷新 6 个内置分类与
 // YouTube 热词,让用户请求永远落在热缓存上(旧实现在缓存命中时直接返回,
 // 预热实际上不会续期,TTL 到点后仍会出现一次 7~30s 的冷请求)。
 //
-// 调度规则:每次挑选"已到期且到期最早"的目标刷新;没有到期目标时睡到最近
-// 到期时间(最多 youtubeWarmTick,避免空转)。失败后 youtubeWarmRetryDelay
+// 调度规则:每轮把所有已到期目标分发出去,由信号量限制同时打上游的数量
+// (youtubeWarmConcurrency);本轮全部结束后再计算下一次唤醒——没有到期目标时
+// 睡到最近到期时间(最多 youtubeWarmTick,避免空转)。失败后 youtubeWarmRetryDelay
 // 再试,不因单次失败放弃该 key。只有配置了 vod_extractor 时才启动。
 func (s *mediaServer) startYouTubeCacheWarmer() {
 	if !s.youtubeRealtimeEnabled() {
@@ -338,43 +368,44 @@ func (s *mediaServer) startYouTubeCacheWarmer() {
 		entries[index].nextAt = now.Add(time.Duration(index) * youtubeWarmStartupStagger)
 	}
 	go func() {
+		slots := make(chan struct{}, youtubeWarmConcurrency)
 		for {
 			now := time.Now()
-			pick := -1
+			next := now.Add(youtubeWarmTick)
+			var due []*youtubeWarmEntry
 			for index := range entries {
 				if entries[index].nextAt.After(now) {
-					continue
-				}
-				if pick < 0 || entries[index].nextAt.Before(entries[pick].nextAt) {
-					pick = index
-				}
-			}
-			if pick < 0 {
-				// 没有到期目标:睡到最近一个到期时间,最多一个 tick。
-				next := now.Add(youtubeWarmTick)
-				for index := range entries {
 					if entries[index].nextAt.Before(next) {
 						next = entries[index].nextAt
 					}
+					continue
 				}
+				due = append(due, &entries[index])
+			}
+			if len(due) == 0 {
+				// 没有到期目标:睡到最近一个到期时间,最多一个 tick。
 				time.Sleep(next.Sub(now))
 				continue
 			}
-			entry := &entries[pick]
-			ctx, cancel := context.WithTimeout(context.Background(), youtubeWarmTimeout)
-			var err error
-			if entry.target.category.ID != "" {
-				_, err = s.refreshYouTubeCategory(ctx, entry.target.category)
-			} else {
-				_, err = s.refreshYouTubeSearch(ctx, entry.target.query)
+			// nextAt 只由各目标自己的 goroutine 写、调度循环在 Wait 之后读,
+			// 不需要额外加锁。
+			var wg sync.WaitGroup
+			for _, entry := range due {
+				wg.Add(1)
+				go func(entry *youtubeWarmEntry) {
+					defer wg.Done()
+					slots <- struct{}{}
+					defer func() { <-slots }()
+					ctx, cancel := context.WithTimeout(context.Background(), youtubeWarmTimeout)
+					defer cancel()
+					delay, err := s.warmYouTubeTarget(ctx, entry.target, entry.interval)
+					if err != nil {
+						log.Printf("youtube cache warm %q: %v", entry.target.displayName(), err)
+					}
+					entry.nextAt = time.Now().Add(delay)
+				}(entry)
 			}
-			cancel()
-			if err != nil {
-				log.Printf("youtube cache warm %q: %v", entry.target.displayName(), err)
-				entry.nextAt = time.Now().Add(youtubeWarmRetryDelay)
-			} else {
-				entry.nextAt = time.Now().Add(entry.interval)
-			}
+			wg.Wait()
 		}
 	}()
 }

@@ -188,8 +188,12 @@ func buildYouTubePlayback(info ytdlpInfo) PlaybackResultResponse {
 		if c.format.Height <= 0 {
 			return
 		}
-		if cur, ok := byHeight[c.format.Height]; !ok || betterCandidate(c, cur) {
-			byHeight[c.format.Height] = c
+		// 按商用档位分桶:YouTube 同一档位常有 1080 与 1078 两种编码高度,按原始
+		// 高度分桶会让 UI 出现两个 "1080P"(标签都经 canonicalHeight 归一);
+		// 一档只留一条最佳候选。
+		key := canonicalHeight(c.format.Height)
+		if cur, ok := byHeight[key]; !ok || betterCandidate(c, cur) {
+			byHeight[key] = c
 		}
 	}
 	for _, f := range muxed {

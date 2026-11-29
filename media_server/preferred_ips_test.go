@@ -10,6 +10,18 @@ import (
 
 // preferred_ips_test.go — 优选 IP 候选池的纯逻辑与端点契约。
 
+func TestPreferredIPSeedsAreCloudflare(t *testing.T) {
+	// 种子池是不经 CF 段校验直接进池的唯一来源,必须全部落在官方段内。
+	for _, seed := range preferredIPSeeds {
+		if !isCloudflareIPv4(seed) {
+			t.Fatalf("seed %q is outside cloudflare ranges", seed)
+		}
+	}
+	if isCloudflareIPv4("8.8.8.8") || isCloudflareIPv4("2606:4700::1") || isCloudflareIPv4("bad") {
+		t.Fatal("non-cloudflare / non-ipv4 addresses must be rejected")
+	}
+}
+
 func TestIsValidIPv4Literal(t *testing.T) {
 	valid := []string{"1.1.1.1", "103.31.4.1", "255.255.255.255", "104.16.0.1"}
 	for _, value := range valid {
@@ -78,8 +90,9 @@ func TestPreferredIPPoolCollectDedupesAndKeepsSeedFallback(t *testing.T) {
 
 func TestPreferredIPPoolCollectKeepsSeedsAndAddsRemote(t *testing.T) {
 	// 种子必须优先(已知能服务本 zone)，公共源只做补充；且两者重复项只保留一次。
+	// 公共源里的非 Cloudflare 段 IP(源站自身/广告位)必须被过滤掉。
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		_, _ = w.Write([]byte("10.9.8.7\n" + preferredIPSeeds[0] + "\n10.9.8.7\n"))
+		_, _ = w.Write([]byte("104.16.1.1\n" + preferredIPSeeds[0] + "\n104.16.1.1\n10.9.8.7\n"))
 	}))
 	defer server.Close()
 
@@ -96,15 +109,18 @@ func TestPreferredIPPoolCollectKeepsSeedsAndAddsRemote(t *testing.T) {
 	if items[0] != preferredIPSeeds[0] {
 		t.Fatalf("seed should come first, got %q", items[0])
 	}
-	// 公共源里不重复的 IP 仍要进池子(多样性靠客户端测速兜住)。
+	// 公共源里不重复的 CF 段 IP 仍要进池子(多样性靠客户端测速兜住)。
 	found := false
 	for _, ip := range items {
 		if ip == "10.9.8.7" {
+			t.Fatalf("non-cloudflare ip must be filtered, got %v", items)
+		}
+		if ip == "104.16.1.1" {
 			found = true
 		}
 	}
 	if !found {
-		t.Fatalf("remote-only ip should be included, got %v", items)
+		t.Fatalf("remote-only cloudflare ip should be included, got %v", items)
 	}
 	// 与种子重复的项只出现一次。
 	count := 0

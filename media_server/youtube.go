@@ -421,6 +421,9 @@ func (s *mediaServer) handleYouTubeSearch(w http.ResponseWriter, r *http.Request
 		return
 	}
 	if !s.youtubeSearchLimiter.allow(clientIPFromRequest(r)) {
+		// 探测名额可能刚被上面的 allow 拿到,这里没打上游就退出,必须归还。
+		s.youtubeCircuit().releaseProbe()
+		w.Header().Set("Retry-After", "60")
 		s.writeError(w, &apiError{Status: http.StatusTooManyRequests, Code: "RATE_LIMITED", Message: "搜索过于频繁,请稍后再试。"})
 		return
 	}
@@ -514,6 +517,8 @@ func (s *mediaServer) handleYouTubeResolve(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	if !s.youtubeResolveLimiter.allow(clientIPFromRequest(r)) {
+		s.youtubeCircuit().releaseProbe()
+		w.Header().Set("Retry-After", "60")
 		s.writeError(w, &apiError{Status: http.StatusTooManyRequests, Code: "RATE_LIMITED", Message: "解析请求过于频繁,请稍后再试。"})
 		return
 	}

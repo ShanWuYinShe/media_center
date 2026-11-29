@@ -88,19 +88,27 @@ func youtubeFailureLabel(err error) string {
 // cookies 过期/风控/extractor 挂掉时,每个新视频仍会触发完整解析(占槽、消耗
 // cookies 寿命),用户侧表现为"所有 YouTube 视频都放不了 + 搜索也变慢"。熔断在
 // 连续 N 次基础设施失败后快失败一段时间,并写入 /healthz,让单台电视的连续
-// 重试不再放大成全站不可用;冷却后放行一个探测请求,成功即恢复。
+// 重试不再放大成全站不可用;冷却到期后进入半开态,只放行**一个**在途探测请求
+// (旧实现冷却一到就把所有等待中的请求一起放出,全站重试会在同一瞬间打满
+// extractor 仅有的 2 个槽),探测成功关闭熔断,失败重新打开并重新计时。
 var (
 	youtubeCircuitThreshold = 3
 	youtubeCircuitCooldown  = 60 * time.Second
+	// youtubeCircuitProbeTimeout 是半开探测的最长等待:探测方可能在不回报结果
+	// 的路径退出(客户端断开/被限流),没有兜底就会把全站卡在半开态。
+	youtubeCircuitProbeTimeout = 90 * time.Second
 )
 
 type youtubeCircuitBreaker struct {
 	mu                  sync.Mutex
 	consecutiveFailures int
-	open                bool
-	openedAt            time.Time
-	lastReason          string
-	lastFailureAt       time.Time
+	// open 为真表示熔断处于打开态(含冷却到期后的半开等待期)。
+	open          bool
+	openedAt      time.Time
+	halfOpen      bool      // 冷却到期后已放行唯一的探测请求,等待其结果
+	probeAt       time.Time // 探测放行时刻,超过 youtubeCircuitProbeTimeout 未回报则重新放行
+	lastReason    string
+	lastFailureAt time.Time
 }
 
 func newYouTubeCircuitBreaker() *youtubeCircuitBreaker {
@@ -108,7 +116,7 @@ func newYouTubeCircuitBreaker() *youtubeCircuitBreaker {
 }
 
 // allow 判断是否放行上游调用;熔断打开且未到冷却期时返回剩余等待时间。
-// 冷却到期后自动进入半开状态:放行一个探测请求,成功会关闭熔断,失败会重新打开。
+// 冷却到期后进入半开状态:只放行一个在途探测请求,其余请求继续快失败。
 func (b *youtubeCircuitBreaker) allow(now time.Time) (bool, time.Duration) {
 	if b == nil {
 		return true, 0
@@ -118,13 +126,31 @@ func (b *youtubeCircuitBreaker) allow(now time.Time) (bool, time.Duration) {
 	if !b.open {
 		return true, 0
 	}
-	elapsed := now.Sub(b.openedAt)
-	if elapsed >= youtubeCircuitCooldown {
-		b.open = false
-		b.consecutiveFailures = 0
-		return true, 0
+	if b.halfOpen {
+		remaining := youtubeCircuitProbeTimeout - now.Sub(b.probeAt)
+		if remaining > 0 {
+			return false, remaining
+		}
+		// 探测超时未回报(探测方中途退出):重新放行一个。
+	} else if elapsed := now.Sub(b.openedAt); elapsed < youtubeCircuitCooldown {
+		return false, youtubeCircuitCooldown - elapsed
 	}
-	return false, youtubeCircuitCooldown - elapsed
+	b.halfOpen = true
+	b.probeAt = now
+	b.consecutiveFailures = 0
+	return true, 0
+}
+
+// releaseProbe 归还半开探测名额:探测方在真正打上游之前就被拒绝(如 per-IP
+// 限流)时调用,否则名额会被白占到探测超时。只有拿到名额的那个请求才会走到
+// 这些拒绝路径,不存在误释放他人探测的问题。
+func (b *youtubeCircuitBreaker) releaseProbe() {
+	if b == nil {
+		return
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.halfOpen = false
 }
 
 func (b *youtubeCircuitBreaker) recordSuccess() {
@@ -135,6 +161,7 @@ func (b *youtubeCircuitBreaker) recordSuccess() {
 	defer b.mu.Unlock()
 	b.consecutiveFailures = 0
 	b.open = false
+	b.halfOpen = false
 	b.lastReason = ""
 }
 
@@ -147,6 +174,13 @@ func (b *youtubeCircuitBreaker) recordInfraFailure(reason string, now time.Time)
 	b.consecutiveFailures++
 	b.lastReason = reason
 	b.lastFailureAt = now
+	if b.halfOpen {
+		// 半开探测失败:重新打开,冷却重新计时。
+		b.halfOpen = false
+		b.open = true
+		b.openedAt = now
+		return
+	}
 	if b.consecutiveFailures >= youtubeCircuitThreshold {
 		b.open = true
 		b.openedAt = now
@@ -166,6 +200,11 @@ func (b *youtubeCircuitBreaker) snapshot(now time.Time) map[string]any {
 		if b.open {
 			state = "open"
 			remaining := youtubeCircuitCooldown - now.Sub(b.openedAt)
+			if b.halfOpen {
+				// 半开态:探测在途,其余请求等待的是探测结果而非冷却。
+				state = "half-open"
+				remaining = youtubeCircuitProbeTimeout - now.Sub(b.probeAt)
+			}
 			if remaining > 0 {
 				retryAfter = int(remaining.Round(time.Second) / time.Second)
 			}

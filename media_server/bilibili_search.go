@@ -43,6 +43,8 @@ const (
 	// 搜索结果缓存上限与 TTL:避免用户来回翻同页/重搜时反复打上游。
 	bilibiliSearchCacheMax = 128
 	bilibiliSearchCacheTTL = 5 * time.Minute
+	// page 参数上限:超出部分按上限处理,不让超大页码白占一次上游调用。
+	bilibiliSearchMaxPage = 200
 )
 
 // B 站官方 Web 接口基址与必需的请求头。URL 用 var:单测覆盖成假上游。
@@ -74,9 +76,12 @@ var wbiMixinKeyTable = [64]int{
 type bilibiliSearchClient struct {
 	http *http.Client
 
-	mu         sync.Mutex
-	mixinKey   string
-	keyExpires time.Time
+	// mu 只保护 mixinKey/keyExpires 的读写(纯内存,无网络调用);nav 刷新由
+	// keyRefreshMu 串行化,网络请求在两把锁之外进行。
+	mu           sync.Mutex
+	mixinKey     string
+	keyExpires   time.Time
+	keyRefreshMu sync.Mutex
 
 	cacheMu sync.Mutex
 	cache   map[string]bilibiliSearchCacheEntry
@@ -157,12 +162,27 @@ type bilibiliSearchPayload struct {
 	} `json:"data"`
 }
 
-// ensureMixinKey 返回 WBI mixin key，过期则重新拉 nav。
-func (c *bilibiliSearchClient) ensureMixinKey(ctx context.Context) (string, error) {
+// currentMixinKey 返回仍在有效期内的 WBI mixin key。
+func (c *bilibiliSearchClient) currentMixinKey() (string, bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.mixinKey != "" && time.Now().Before(c.keyExpires) {
-		return c.mixinKey, nil
+		return c.mixinKey, true
+	}
+	return "", false
+}
+
+// ensureMixinKey 返回 WBI mixin key，过期则重新拉 nav。
+// 刷新用 double-checked + 独立刷新锁:nav 请求在数据锁之外发出,nav 慢/超时
+// 期间不会把所有并发搜索卡在同一把锁上;排队期间已被刷新的请求直接返回。
+func (c *bilibiliSearchClient) ensureMixinKey(ctx context.Context) (string, error) {
+	if key, ok := c.currentMixinKey(); ok {
+		return key, nil
+	}
+	c.keyRefreshMu.Lock()
+	defer c.keyRefreshMu.Unlock()
+	if key, ok := c.currentMixinKey(); ok {
+		return key, nil
 	}
 	raw, err := c.getJSON(ctx, bilibiliNavURL, nil)
 	if err != nil {
@@ -177,10 +197,13 @@ func (c *bilibiliSearchClient) ensureMixinKey(ctx context.Context) (string, erro
 	if imgKey == "" || subKey == "" {
 		return "", fmt.Errorf("nav returned empty wbi keys")
 	}
-	c.mixinKey = wbiMixinKey(imgKey, subKey)
+	key := wbiMixinKey(imgKey, subKey)
+	c.mu.Lock()
+	c.mixinKey = key
 	// 保守取 10 分钟:官方未公布精确有效期，过长会在密钥轮换后签名失败。
 	c.keyExpires = time.Now().Add(10 * time.Minute)
-	return c.mixinKey, nil
+	c.mu.Unlock()
+	return key, nil
 }
 
 // wbiKeyFromURL 从 ".../<key>.png" 里取 key。
@@ -278,7 +301,7 @@ func (c *bilibiliSearchClient) searchVideos(ctx context.Context, query string, p
 	if page < 1 {
 		page = 1
 	}
-	cacheKey := fmt.Sprintf("%s#%d", strings.ToLower(query), page)
+	cacheKey := bilibiliSearchCacheKey(query, page)
 	if items, total, ok := c.cacheGet(cacheKey); ok {
 		return items, total, nil
 	}
@@ -390,6 +413,16 @@ func upgradeToHTTPS(raw string) string {
 	}
 }
 
+// bilibiliSearchCacheKey 是搜索结果缓存键:关键词归一化(小写/去空白)+ 页码。
+func bilibiliSearchCacheKey(query string, page int) string {
+	return fmt.Sprintf("%s#%d", strings.ToLower(strings.TrimSpace(query)), page)
+}
+
+// peekSearch 只读缓存(不打上游、不计限流):handler 用它决定是否要消耗 per-IP 配额。
+func (c *bilibiliSearchClient) peekSearch(query string, page int) ([]VideoSummary, int64, bool) {
+	return c.cacheGet(bilibiliSearchCacheKey(query, page))
+}
+
 func (c *bilibiliSearchClient) cacheGet(key string) ([]VideoSummary, int64, bool) {
 	c.cacheMu.Lock()
 	defer c.cacheMu.Unlock()
@@ -447,10 +480,12 @@ func (s *mediaServer) handleBilibiliSearch(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	query := strings.TrimSpace(r.URL.Query().Get("q"))
+	// bilibiliSearchMaxPage 是页码上限:B 站搜索接口只开放前若干页,过大的
+	// page 只会换来上游 -352 风控或空结果,还占用一次真实上游调用。
 	page := 1
 	if raw := strings.TrimSpace(r.URL.Query().Get("page")); raw != "" {
 		if parsed, err := strconv.Atoi(raw); err == nil && parsed > 0 {
-			page = parsed
+			page = min(parsed, bilibiliSearchMaxPage)
 		}
 	}
 	// 空关键词直接返回空结果(与 youtube 搜索端点一致)，不消耗配额。
@@ -463,12 +498,20 @@ func (s *mediaServer) handleBilibiliSearch(w http.ResponseWriter, r *http.Reques
 		s.writeError(w, &apiError{Status: http.StatusBadRequest, Code: "QUERY_TOO_LONG", Message: "搜索关键词过长。"})
 		return
 	}
-	// 该端点要求 token，但仍是真实上游调用，做 per-IP 限流。
+	// 缓存命中是纯内存操作,不消耗 per-IP 配额(与 youtube 搜索/分类口径一致):
+	// 用户来回翻同一页不应被"搜索过于频繁"拦住。
+	if items, total, ok := s.bilibiliSearch.peekSearch(query, page); ok {
+		w.Header().Set("Cache-Control", "public, max-age=30")
+		s.writeJSON(w, http.StatusOK, SearchResponse{Query: query, Page: page, PageSize: bilibiliSearchPageSize, Total: total, Items: items})
+		return
+	}
+	// 该端点要求 token，但仍是真实上游调用,只有真正打上游的未命中请求计配额。
 	limiter := s.bilibiliSearchLimiter
 	if limiter == nil {
 		limiter = defaultBilibiliSearchLimiter
 	}
 	if !limiter.allow(clientIPFromRequest(r)) {
+		w.Header().Set("Retry-After", "60")
 		s.writeError(w, &apiError{Status: http.StatusTooManyRequests, Code: "RATE_LIMITED", Message: "搜索过于频繁，请稍后再试。"})
 		return
 	}
@@ -483,5 +526,5 @@ func (s *mediaServer) handleBilibiliSearch(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	w.Header().Set("Cache-Control", "public, max-age=30")
-	s.writeJSON(w, http.StatusOK, SearchResponse{Query: query, Total: total, Items: items})
+	s.writeJSON(w, http.StatusOK, SearchResponse{Query: query, Page: page, PageSize: bilibiliSearchPageSize, Total: total, Items: items})
 }

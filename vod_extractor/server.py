@@ -19,28 +19,31 @@ from urllib.parse import urlparse
 HOST = os.environ.get("HOST", "0.0.0.0")
 PORT = int(os.environ.get("PORT", "8790"))
 EXTRACTOR_BIN = os.environ.get("VOD_EXTRACTOR_BIN", "yt-dlp")
-TIMEOUT_SECONDS = max(1, int(os.environ.get("VOD_EXTRACTOR_TIMEOUT_MS", "30000")) // 1000)
+# 超时/上限类环境变量统一用 "or 默认值" 兜底:compose 用 ${VAR:-} 注入时键存在但
+# 值为空,os.environ.get 的默认值对空串不生效,int("") 会在模块顶层炸掉进程
+# (import 即死 → crash loop)。默认值与 Dockerfile ENV 保持同值。
+TIMEOUT_SECONDS = max(1, int(os.environ.get("VOD_EXTRACTOR_TIMEOUT_MS") or "60000") // 1000)
 # yt-dlp stdout 保留上限:正常格式列表 JSON 只有几十 KB(格式很多的长视频也就
 # 1~2MB)。20MB 旧值在 768M 的 extractor 容器里问题不大,但 media_server 只有
 # 64M,需要把单请求最坏分配压下来;两边同步收紧到 8MB,保持"extractor 超限先
 # 失败"的契约(否则 server 侧会读到被截断的响应)。
-MAX_OUTPUT_BYTES = int(os.environ.get("VOD_EXTRACTOR_MAX_OUTPUT_BYTES", str(8 * 1024 * 1024)))
+MAX_OUTPUT_BYTES = int(os.environ.get("VOD_EXTRACTOR_MAX_OUTPUT_BYTES") or str(8 * 1024 * 1024))
 MAX_REQUEST_BYTES = 16 * 1024
 MAX_ERROR_BYTES = 64 * 1024
-MAX_CONCURRENT = max(1, int(os.environ.get("VOD_EXTRACTOR_MAX_CONCURRENT", "2")))
+MAX_CONCURRENT = max(1, int(os.environ.get("VOD_EXTRACTOR_MAX_CONCURRENT") or "2"))
 # 并发槽排队:满槽时不再立刻 503,先排队最多 N 毫秒(默认 3s)吸收多端
 # 同时请求的短突发;等不到才返回 busy(503, reason=busy)。media_server 对
 # busy 再做一次短退避重试。
 # 取值上限受调用方预算约束:resolve 端到端 70s,而单次解析最长 60s,
 # 若排队过久会与调用方超时相撞(客户端已放弃、槽位仍被占)。3s 下最坏
 # 路径为 3s + 3s 退避 + 60s = 66s < 70s。
-QUEUE_TIMEOUT_MS = max(0, int(os.environ.get("VOD_EXTRACTOR_QUEUE_TIMEOUT_MS", "3000")))
+QUEUE_TIMEOUT_MS = max(0, int(os.environ.get("VOD_EXTRACTOR_QUEUE_TIMEOUT_MS") or "3000"))
 QUEUE_TIMEOUT_SECONDS = QUEUE_TIMEOUT_MS / 1000.0
 # 搜索独立超时:搜索只抓 flat 列表页(不走 Deno 签名/PO Token),典型数秒;
 # 旧实现与解析共用 60s 超时,慢搜索会长时间占住并发槽,让 media_server
 # (搜索超时 35s)先放弃、进程却还在跑。默认 20s 保证先于调用方结束。
 SEARCH_TIMEOUT_SECONDS = max(
-    1, int(os.environ.get("VOD_EXTRACTOR_SEARCH_TIMEOUT_MS", "20000")) // 1000
+    1, int(os.environ.get("VOD_EXTRACTOR_SEARCH_TIMEOUT_MS") or "20000") // 1000
 )
 DEFAULT_COOKIES_FILE = "/config/youtube-cookies.txt"
 # extractor_command 的哨兵:区分“调用方显式传 None(本次不用 cookies)”与
@@ -375,9 +378,10 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header("content-length", str(len(body)))
             self.end_headers()
             self.wfile.write(body)
-        except (BrokenPipeError, ConnectionResetError):
-            # 客户端已断连(调用方超时主动放弃很常见):关闭连接并吞掉异常,
-            # 否则漏到 ThreadingMixIn.handle_error 打整段 traceback;
+        except (BrokenPipeError, ConnectionResetError, TimeoutError):
+            # 客户端已断连(调用方超时主动放弃很常见)或慢客户端写响应撞上 socket
+            # 写超时(Handler.timeout,socket.timeout 即 TimeoutError):关闭连接并
+            # 吞掉异常,否则漏到 ThreadingMixIn.handle_error 打整段 traceback;
             # 访问日志照记(status 是真实产生的)。
             self.close_connection = True
         self.log_json(status, payload)
@@ -533,24 +537,28 @@ def parse_search_payload(payload):
 
 def search_youtube(query, limit):
     """YouTube 搜索:走 yt-dlp 的 ytsearch 伪播放列表(--flat-playlist 只抓
-    搜索结果页,不逐个解析视频),与观众浏览器同一条公开前端路径,无 Data API 配额。"""
+    搜索结果页,不逐个解析视频),与观众浏览器同一条公开前端路径,无 Data API 配额。
+    flat 列表页不触发播放风控,不带 cookies。"""
     acquire_extractor_slot()
     try:
         return run_extractor(
             f"ytsearch{limit}:{query}",
             single_video=False,
             timeout_seconds=SEARCH_TIMEOUT_SECONDS,
+            need_cookies=False,
         )
     finally:
         release_extractor_slot()
 
 
-def run_extractor(url, single_video=True, timeout_seconds=None):
+def run_extractor(url, single_video=True, timeout_seconds=None, need_cookies=True):
     # cookies 源文件在部署时是只读挂载:yt-dlp 退出时会回写 cookies,
     # 直接 --cookies /config/youtube-cookies.txt 会抛
     # "Read-only file system",把成功解析变成 502。每次执行复制到容器内
     # 可写的临时文件(0600),结束后删除。
-    cookies_file = writable_cookies_copy()
+    # need_cookies=False(搜索)跳过复制:ytsearch flat 列表页不需要 cookies,
+    # 也免去了每次搜索一次文件复制,更不会让 cookies 配置错误连带拖垮搜索。
+    cookies_file = writable_cookies_copy() if need_cookies else None
     try:
         return _run_extractor(url, single_video, cookies_file, timeout_seconds)
     finally:
@@ -762,7 +770,14 @@ class BoundedThreadingHTTPServer(ThreadingHTTPServer):
         if not self._conn_slots.acquire(blocking=False):
             self.close_request(request)
             return
-        super().process_request(request, client_address)
+        try:
+            super().process_request(request, client_address)
+        except (RuntimeError, OSError):
+            # 线程起不来(资源耗尽下 Thread.start 抛 "can't start new thread"):
+            # 已拿到的槽位必须归还,否则每次失败都永久少一个名额,最终所有新连接
+            # 都被当成超限关闭。
+            self._conn_slots.release()
+            self.close_request(request)
 
     def process_request_thread(self, request, client_address):
         try:

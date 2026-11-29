@@ -53,41 +53,67 @@ ORDER BY v.provider, v.native_id`)
 		return 0, 0, 0, err
 	}
 
-	// Step 2: 读取所有 _pN 的分类成员(一次查出,避免逐条 Query)
-	memberSQL := `SELECT provider, native_id, category_id, status, score, pinned, rank, COALESCE(reviewer,''), COALESCE(reviewed_at,'') FROM category_members WHERE provider=? AND native_id=?`
+	// Step 2: 一次查出所有 _pN 的分类成员:选中谓词与 Step 1 完全相同,
+	// 不再按视频逐条 Query(N+1,脏数据上千条时就是上千次往返)。
+	memberSQL := `SELECT provider, native_id, category_id, status, score, pinned, rank, COALESCE(reviewer,''), COALESCE(reviewed_at,'')
+FROM category_members WHERE ` + pageGlobCond("provider", "native_id") + `
+ORDER BY provider, native_id`
 	type memberRow struct {
 		provider, nativeID, catID, status, reviewer, reviewedAt string
 		score, pinned                                           int64
 		rank                                                    sql.NullInt64
 	}
 	pageMembers := make(map[string][]memberRow) // key: provider|native_id
-	for _, key := range allKeys {
-		entries := pageMap[key]
-		for _, entry := range entries {
-			mrows, qerr := c.db.Query(memberSQL, entry.Provider, entry.NativeID)
-			if qerr != nil {
-				return 0, 0, 0, fmt.Errorf("query members for %s/%s: %w", entry.Provider, entry.NativeID, qerr)
-			}
-			for mrows.Next() {
-				var mr memberRow
-				if err := mrows.Scan(&mr.provider, &mr.nativeID, &mr.catID, &mr.status, &mr.score, &mr.pinned, &mr.rank, &mr.reviewer, &mr.reviewedAt); err != nil {
-					mrows.Close()
-					return 0, 0, 0, fmt.Errorf("scan member: %w", err)
-				}
-				mkey := entry.Provider + "|" + entry.NativeID
-				pageMembers[mkey] = append(pageMembers[mkey], mr)
-			}
+	mrows, err := c.db.Query(memberSQL)
+	if err != nil {
+		return 0, 0, 0, fmt.Errorf("query page members: %w", err)
+	}
+	for mrows.Next() {
+		var mr memberRow
+		if err := mrows.Scan(&mr.provider, &mr.nativeID, &mr.catID, &mr.status, &mr.score, &mr.pinned, &mr.rank, &mr.reviewer, &mr.reviewedAt); err != nil {
 			mrows.Close()
+			return 0, 0, 0, fmt.Errorf("scan member: %w", err)
+		}
+		mkey := mr.provider + "|" + mr.nativeID
+		// 只保留 Step 1 已选中视频的成员(孤立成员行不参与合并)。
+		if _, ok := pageMap[mkey]; ok {
+			pageMembers[mkey] = append(pageMembers[mkey], mr)
 		}
 	}
+	mrows.Close()
+	if err := mrows.Err(); err != nil {
+		return 0, 0, 0, err
+	}
 
-	// Step 3: 检查哪些 base 视频已存在
-	baseExists := make(map[string]bool)
-	for _, key := range allKeys {
-		parts := strings.SplitN(key, "|", 2)
-		var exists bool
-		_ = c.db.QueryRow(`SELECT 1 FROM videos WHERE provider=? AND native_id=?`, parts[0], parts[1]).Scan(&exists)
-		baseExists[key] = exists
+	// Step 3: 用 (provider, native_id) IN (...) 一次查出已存在的 base 视频;
+	// 分块以停留在 SQLite 参数个数上限之下。
+	baseExists := make(map[string]bool, len(allKeys))
+	const baseLookupChunk = 200
+	for start := 0; start < len(allKeys); start += baseLookupChunk {
+		end := min(start+baseLookupChunk, len(allKeys))
+		placeholders := make([]string, 0, end-start)
+		args := make([]any, 0, 2*(end-start))
+		for _, key := range allKeys[start:end] {
+			parts := strings.SplitN(key, "|", 2)
+			placeholders = append(placeholders, "(?,?)")
+			args = append(args, parts[0], parts[1])
+		}
+		rows, qerr := c.db.Query(`SELECT provider, native_id FROM videos WHERE (provider, native_id) IN (`+strings.Join(placeholders, ",")+`)`, args...)
+		if qerr != nil {
+			return 0, 0, 0, fmt.Errorf("query base videos: %w", qerr)
+		}
+		for rows.Next() {
+			var provider, nativeID string
+			if err := rows.Scan(&provider, &nativeID); err != nil {
+				rows.Close()
+				return 0, 0, 0, fmt.Errorf("scan base video: %w", err)
+			}
+			baseExists[provider+"|"+nativeID] = true
+		}
+		rows.Close()
+		if err := rows.Err(); err != nil {
+			return 0, 0, 0, err
+		}
 	}
 
 	// Step 4: 在一个事务内完成所有写入
@@ -138,6 +164,11 @@ ON CONFLICT(category_id, provider, native_id) DO NOTHING`,
 		}
 
 		for _, entry := range entries {
+			// 合并后 _pN 不再是独立视频,先清掉合集里指向它的成员行,否则留下
+			// 指向已删视频的孤儿引用(公开队列的 EXISTS 子查询永远命中不到)。
+			if _, err = tx.Exec(`DELETE FROM collection_members WHERE provider=? AND native_id=?`, provider, entry.NativeID); err != nil {
+				return 0, 0, 0, fmt.Errorf("delete collection member %s/%s: %w", provider, entry.NativeID, err)
+			}
 			if _, err = tx.Exec(`DELETE FROM category_members WHERE provider=? AND native_id=?`, provider, entry.NativeID); err != nil {
 				return 0, 0, 0, fmt.Errorf("delete member %s/%s: %w", provider, entry.NativeID, err)
 			}

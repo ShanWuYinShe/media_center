@@ -122,11 +122,13 @@ func (s *mediaServer) handleAppDownload(w http.ResponseWriter, r *http.Request) 
 			})
 			return
 		}
+		// 清单损坏/sha256 非法/下载地址无法推导是服务端故障,与更新检查端点对齐
+		// 返回 503 UPDATE_UNAVAILABLE;404 会让客户端误判为"没有发布过更新"。
 		log.Printf("app download manifest read error: %v", err)
 		s.writeError(w, &apiError{
-			Status:  http.StatusNotFound,
-			Code:    "NOT_FOUND",
-			Message: "暂无可下载的 App 更新。",
+			Status:  http.StatusServiceUnavailable,
+			Code:    "UPDATE_UNAVAILABLE",
+			Message: "更新服务暂不可用，请稍后重试。",
 		})
 		return
 	}
@@ -315,8 +317,35 @@ func (s *mediaServer) appDownloadURL(r *http.Request, variant, sha256Hex string)
 // appUpdateHealth 返回 update 通道状态(ok/missing/error)供 /healthz 使用。
 // 清单损坏/sha 非法/APK 缺失会让更新检查返回 503,但只有暴露在探针/监控上,
 // 运维才能在"所有电视都收不到更新"之前发现(旧实现静默 204 + 一行日志)。
+//
+// 结果按清单文件的 mtime/size 缓存:/healthz 是探针路径,每次请求都读文件 +
+// 解析 + stat APK 没有必要;清单变化(发版走原子替换)后下一次调用自然重算。
 func (s *mediaServer) appUpdateHealth() string {
-	data, err := os.ReadFile(s.appUpdateManifestPath(""))
+	manifestPath := s.appUpdateManifestPath("")
+	st, statErr := os.Stat(manifestPath)
+	s.appUpdateHealthMu.Lock()
+	defer s.appUpdateHealthMu.Unlock()
+	if statErr != nil {
+		// 清单不可达:不缓存判定,下次调用重新 stat。
+		s.appUpdateHealthStat = nil
+		s.appUpdateHealthResult = ""
+		if errors.Is(statErr, os.ErrNotExist) {
+			return "missing"
+		}
+		return "error"
+	}
+	if s.appUpdateHealthStat != nil && s.appUpdateHealthResult != "" && sameFileStat(st, s.appUpdateHealthStat) {
+		return s.appUpdateHealthResult
+	}
+	result := s.evaluateAppUpdateHealth(manifestPath)
+	s.appUpdateHealthStat = st
+	s.appUpdateHealthResult = result
+	return result
+}
+
+// evaluateAppUpdateHealth 读取并校验清单,得出更新通道状态(ok/missing/error)。
+func (s *mediaServer) evaluateAppUpdateHealth(manifestPath string) string {
+	data, err := os.ReadFile(manifestPath)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return "missing"

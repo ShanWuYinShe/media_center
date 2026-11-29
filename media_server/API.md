@@ -30,14 +30,15 @@
 | 400 | `QUERY_TOO_LONG` | 搜索关键词超过 128 字节 |
 | 401 | `UNAUTHORIZED` | 凭证接口令牌缺失/不匹配，或服务端未配置令牌 |
 | 404 | `NOT_FOUND` | 资源不存在（分类、路径等） |
-| 429 | `RATE_LIMITED` | 触发 per-IP 限流 |
+| 404 | `THUMBNAIL_UNAVAILABLE` / `STREAM_UNAVAILABLE` | youtube 缩略图全部候选缺失，或播放流 token 不存在/已过期（服务重启后需重新 resolve） |
+| 429 | `RATE_LIMITED` | 触发 per-IP 限流（带 `Retry-After: 60`）；搜索/分类/解析/缩略图/B 站搜索的**缓存命中不计配额**，只有真正打上游的未命中请求才计数 |
 | 500 | `INTERNAL_ERROR` | 服务端内部错误 |
-| 502 | `UPSTREAM_ERROR` / `RESOLVE_FAILED` | youtube 实时端点：**内容类**失败（视频受限/地区限制/私有/无可用格式），重试无效 |
+| 502 | `UPSTREAM_ERROR` / `RESOLVE_FAILED` | youtube 实时端点：**内容类**失败（视频受限/地区限制/私有/无可用格式），重试无效；播放流中转上游拉流失败也返回 502 `UPSTREAM_ERROR` |
 | 503 | `SERVICE_BUSY` | 并发满载：catalog 搜索闸门，或 youtube 实时端点排队等不到 vod_extractor 并发槽（带 `Retry-After`，稍后重试即可） |
 | 503 | `RESOLVE_UNAVAILABLE` / `UPSTREAM_UNAVAILABLE` | youtube 实时通道**基础设施类**故障（cookies 失效/风控/extractor 不可达/超时/配置错误）：带 `Retry-After`，可安全重试；不按视频负缓存，连续失败会触发进程级熔断（见 `/healthz` 的 `youtube` 字段） |
 | 503 | `CONTENT_PREPARING` | youtube 分类端点 12s 服务端预算内未拿到结果（冷缓存）：带 `Retry-After: 5`，后台单飞会继续填充缓存，稍后重试直接命中 |
-| 503 | `CATALOG_UNAVAILABLE` | catalog 暂不可用（启动打开失败等）：目录相关端点返回 503（`no-store`）而不是 200 空目录，客户端可重试；服务端会后台退避重开（成功后自动恢复、无需重启进程），`/healthz` 显示 `catalog=error` 与具体原因 |
-| 503 | `UPDATE_UNAVAILABLE` | App 更新清单损坏（JSON/sha256 非法）或 APK 缺失：更新检查返回 503 而不是静默 204，`/healthz` 显示 `appUpdate=error` |
+| 503 | `CATALOG_UNAVAILABLE` | catalog 暂不可用（启动打开失败等）：目录相关端点返回 503（`no-store`）而不是 200 空目录，客户端可重试；服务端会后台退避重开（成功后自动恢复、无需重启进程），`/healthz` 显示 `catalog=error`（具体原因只在 `/health` 回显） |
+| 503 | `UPDATE_UNAVAILABLE` | App 更新清单损坏（JSON/sha256 非法）或 APK 缺失：更新检查与下载端点均返回 503 而不是静默 204 / 404，`/healthz` 显示 `appUpdate=error` |
 | 410 | `APK_VERSION_GONE` | APK 下载的版本令牌 `v` 与当前 manifest 不匹配（发版后旧地址）：客户端应重新检查更新，不再返回当前 APK |
 | 503 | `TIMEOUT` | 单个 API 请求超过服务端 75s 硬超时（防慢查询/卡住 handler 拖垮服务；超时响应为同一 JSON 包络，可安全重试） |
 | 503 | `NOT_CONFIGURED` | youtube 实时端点：服务端未配置 API key / 解析服务 |
@@ -69,7 +70,7 @@ type VideoSummary = {
 
 ### `GET /healthz`（无版本前缀）
 
-无鉴权存活探针，同时可诊断 catalog 状态。公开路径 `/health`、`/api/health` 行为一致。
+无鉴权存活探针，同时可诊断 catalog 状态。公开路径 `/health`、`/api/health` 响应结构一致；仅 `/health`（容器 healthcheck 用）在 catalog 故障时附带 `catalogError` 原因。
 
 ```json
 {
@@ -110,13 +111,14 @@ type VideoSummary = {
 `resolveLastMs`/`resolveAvgMs`/`resolveCount` 为真实上游解析的最近/平均/累计耗时（毫秒），
 `searchLastMs` 为最近一次上游搜索（含分类预热）耗时——用于判断"慢在解析还是慢在缓存失效"。
 
-`catalog` 取值：`ok`（数据库已打开）、`disabled`（未配置 DB）、`error`（配置了 DB 但打开失败）。`error` 时 HTTP 状态为 **503**，`status` 为 `degraded`，并附 `catalogError` 文字原因——服务仍能响应 503，但这是必须告警的故障态；服务端每 30s→5min 退避重开数据库，成功后自动恢复 `ok`，无需重启进程。
+`catalog` 取值：`ok`（数据库已打开）、`disabled`（未配置 DB）、`error`（配置了 DB 但打开失败）。`error` 时 HTTP 状态为 **503**，`status` 为 `degraded`——服务仍能响应 503，但这是必须告警的故障态；服务端每 30s→5min 退避重开数据库，成功后自动恢复 `ok`，无需重启进程。`catalogError` 文字原因（可能含数据库路径）只在 `/health` 返回，公网可达的 `/healthz` 与 `/api/health` 只给状态。
+`appUpdate` 的判定按清单文件 mtime/size 缓存：探针每次只 stat 清单，清单变化后才重新解析与校验 APK。
 
 `bilibiliSearch` 是 B 站全站实时搜索的失败观测：`failuresTotal` 为单调累计失败次数（nav 密钥获取、签名、上游 403 风控、接口改版都计入），`lastFailure`/`lastFailureAt` 为最近一次失败原因与时间（UTC）。正常使用时不变或缓慢增长；**持续快速增长意味着 B 站风控升级或接口改版**，搜索端点会持续 502——此时应升级 yt-dlp 相关组件或临时下线 B 站搜索入口。
 
 `appUpdate` 是 App 更新通道状态：`ok`（清单与 APK 均可用）、`missing`（未发布过更新，检查更新返回 204）、`error`（清单损坏/sha256 非法/APK 缺失，检查更新返回 503 `UPDATE_UNAVAILABLE`）。
 
-`youtube` 是 YouTube 实时通道的熔断状态（仅在配置了 `MEDIA_SERVER_VOD_EXTRACTOR_URL` 时出现）：`circuit=open` 表示连续基础设施失败（cookies 失效/风控/extractor 不可达等）已触发快失败，`retryAfterSeconds` 为剩余冷却时间；冷却后半开放行探测请求，成功后自动恢复 `closed`。看到 `open` 应优先检查 extractor 容器、cookies 与上游网络，而不是怀疑某个视频。
+`youtube` 是 YouTube 实时通道的熔断状态（仅在配置了 `MEDIA_SERVER_VOD_EXTRACTOR_URL` 时出现）：`circuit=open` 表示连续基础设施失败（cookies 失效/风控/extractor 不可达等）已触发快失败，`retryAfterSeconds` 为剩余冷却时间；冷却到期后进入 `circuit=half-open`，**只放行一个在途探测请求**（其余请求继续 503，`retryAfterSeconds` 为探测剩余等待），探测成功自动恢复 `closed`，失败重新 `open` 并重新计时；探测方中途退出（客户端断开等）时最多 90s 后重新放行探测。后台预热器与用户请求共用该熔断器：熔断打开时预热不打上游。看到 `open` 应优先检查 extractor 容器、cookies 与上游网络，而不是怀疑某个视频。
 
 ### `GET /api/providers`
 
@@ -160,7 +162,7 @@ App 首页启动聚合端点：一次返回 providers 与指定 provider 的分�
 
 `minDurationSeconds` / `maxDurationSeconds` 为可选的时长筛选（单位秒，**含边界**），用于「短片/中片/长片」等档位；两者可单独使用。启用筛选时时长缺失的视频会被排除，`total` 为筛选后的总数。参数非数字、负数或 `min > max` 返回 400 `BAD_REQUEST`。
 
-`provider=youtube` 时该端点把分类映射为一次实时 ytsearch：需要 `X-App-Token`，与 YouTube 搜索共用每 IP 每分钟 12 次限流，但**缓存命中不计数**（翻回刚看过的分类不会 429）；只支持第 1 页（`page=2` 返回空页），`total` 为本次返回条数，时长筛选参数被忽略。分类限流的文案是"分类加载过于频繁"（与搜索区分）；yt-dlp 并发槽满时同样映射 503 `SERVICE_BUSY` + `Retry-After`。
+`provider=youtube` 时该端点把分类映射为一次实时 ytsearch：需要 `X-App-Token`，与 YouTube 搜索共用每 IP 每分钟 12 次限流，但**缓存命中不计数**（翻回刚看过的分类不会 429，超出时 429 带 `Retry-After: 60`）；只支持第 1 页（`page=2` 返回空页），`total` 与 `pageSize` 均为本次实际返回条数（ytsearch 单页条数由上游决定，不保证等于请求的 `pageSize`），时长筛选参数被忽略。分类限流的文案是"分类加载过于频繁"（与搜索区分）；yt-dlp 并发槽满时同样映射 503 `SERVICE_BUSY` + `Retry-After`。
 服务端给该端点 **12s 预算**（短于两端 App 目录客户端的 15s 读超时）：预算内没拿到结果返回 503 `CONTENT_PREPARING` + `Retry-After: 5`，后台单飞继续跑完并填充缓存，App 稍后重试即可命中，不会看到"网络错误"。
 
 ```json
@@ -200,11 +202,13 @@ App 首页启动聚合端点：一次返回 providers 与指定 provider 的分�
 
 在已审核（approved）目录中按关键词子串搜索（匹配标题/简介/作者，大小写不敏感，跨分类去重），按 pinned > score > native_id 排序。**不调任何上游**。`q` 为空返回空结果（不消耗限流配额）；`provider` 可选，非空时只搜索该视频源（App 端只支持 bilibili 播放时用它排除其他 provider 的结果）。
 
-**限流**：本端点匿名可达且是服务端最重的公开查询（每次请求做两次全表扫描），同一 IP 每分钟超过 30 次返回 429 `RATE_LIMITED`；服务端并发搜索满载（保护目录浏览主链路）返回 503 `SERVICE_BUSY`。成功响应带 `Cache-Control: public, max-age=30`。
+**限流**：本端点匿名可达且是服务端最重的公开查询（每次请求做两次全表扫描），同一 IP 每分钟超过 30 次返回 429 `RATE_LIMITED` + `Retry-After: 60`；服务端并发搜索满载（保护目录浏览主链路）返回 503 `SERVICE_BUSY`。成功响应带 `Cache-Control: public, max-age=30`。
 
 ```json
-{ "query": "流浪地球", "total": 2, "items": [ { "id": "BV1xxx", "title": "流浪地球", ... } ] }
+{ "query": "流浪地球", "page": 1, "pageSize": 20, "total": 2, "items": [ { "id": "BV1xxx", "title": "流浪地球", ... } ] }
 ```
+
+`page`/`pageSize` 回显生效的分页参数。`SearchResponse` 没有 `nextPageToken` 字段（各端点均无翻页令牌，客户端按 `page` 递增、`items` 为空或不足 `pageSize` 时终止）。
 
 ### `GET /api/providers/credentials`
 
@@ -234,17 +238,17 @@ YouTube **实时搜索**：经 vod_extractor 的 yt-dlp `ytsearch`（flat 模式
 }
 ```
 
-`total` 是本次返回条数（ytsearch 单页固定 20 条），不返回 `nextPageToken`。
+`total` 是本次返回条数（ytsearch 单页固定 20 条）；单页无翻页，响应不回显 `page`/`pageSize`，也没有 `nextPageToken`。
 
 - 未配置 `MEDIA_SERVER_VOD_EXTRACTOR_URL` 返回 503 `NOT_CONFIGURED`；yt-dlp 失败（cookies 失效、风控、extractor 不可达/超时等基础设施类）返回 503 `UPSTREAM_UNAVAILABLE` + `Retry-After: 15`（可安全重试；连续失败会触发进程级熔断，见 `/healthz` 的 `youtube` 字段）。旧版 extractor 的裸 502（无 `reason`）保留 502 `UPSTREAM_ERROR` 兼容。
 
 ### `GET /api/providers/bilibili/search?q=&page=1`
 
-B 站**全站**实时搜索：服务端代理 B 站官方搜索接口（WBI 签名），按关键词返回全站视频。要求 `X-App-Token`，限流 20/min/IP；结果带 30s `Cache-Control`，服务端另有 5min 按页缓存。
+B 站**全站**实时搜索：服务端代理 B 站官方搜索接口（WBI 签名），按关键词返回全站视频。要求 `X-App-Token`，限流 20/min/IP（**缓存命中不计数**，只有真正打 B 站的未命中请求才计配额，超出时 429 + `Retry-After: 60`）；结果带 30s `Cache-Control`，服务端另有 5min 按页缓存。`page` 上限 200，超出按 200 处理。
 
 **与 `/api/search` 的区别**：`/api/search` 只在已审核目录内做关键词过滤（收录范围小）；本端点搜的是 B 站全站（与用户在 B 站网页里搜索同源）。App 的 B 站搜索应走本端点。
 
-响应结构同 `SearchResponse`：`total` 为 B 站返回的命中总数，`items` 为当前页（每页 20 条，`id` 为 bvid，可直接用于播放解析）；`title` 已去掉高亮标签并补上「UP主: 标题」前缀。结果**不写 catalog**（与 youtube 实时通道同一受控例外）。
+响应结构同 `SearchResponse`：`page`/`pageSize`（固定 20）回显生效分页，`total` 为 B 站返回的命中总数，`items` 为当前页（`id` 为 bvid，可直接用于播放解析）；`title` 已去掉高亮标签并补上「UP主: 标题」前缀。结果**不写 catalog**（与 youtube 实时通道同一受控例外）。
 
 ### `GET /api/providers/youtube/thumb/{videoID}/{quality}.jpg`
 
@@ -252,9 +256,9 @@ YouTube 缩略图代理：服务端代取 `i.ytimg.com` 图片并返回字节（
 
 - `videoID`：11 字符视频 ID（大小写敏感，与播放解析同一格式校验）。
 - `quality`：`hq`（480px，所有视频必有）/ `sd`（640px，缺失时回退 hq）/ `maxres`（1280px，缺失时依次回退 sd → hq）。
-- 响应 `image/jpeg`，带 `Cache-Control: public, max-age=7d, immutable`（URL 以 .jpg 结尾，Cloudflare 默认静态缓存生效）；服务端另有进程内 LRU（96 条）避免反复回源。
-- 全部候选缺失返回 404（`no-store`）。无鉴权——URL 形态固定、不能代理任意地址，不是开放代理。
-- 带 per-IP 限流（150/min/IP，超出 429 + `Retry-After`）：每个缓存 miss 都是一次服务端到 googlevideo 的回源，限流防止本端点被当免费图片 CDN 刷爆带宽。
+- 响应 `image/jpeg`，带 `Cache-Control: public, max-age=7d, immutable`（URL 以 .jpg 结尾，Cloudflare 默认静态缓存生效）；服务端另有进程内 LRU（48 条、单张上限 512KiB，最坏 24MiB）避免反复回源。
+- 全部候选缺失返回 404 `THUMBNAIL_UNAVAILABLE`（统一 JSON 错误包络，`no-store`）。无鉴权——URL 形态固定、不能代理任意地址，不是开放代理。
+- 带 per-IP 限流（150/min/IP，超出 429 + `Retry-After: 60`）：每个缓存 miss 都是一次服务端到 googlevideo 的回源，限流防止本端点被当免费图片 CDN 刷爆带宽；**LRU 命中不计配额**。
 
 **youtube 实时搜索/分类结果里的 `thumbnailUrl`（hq）与 `thumbnailUrlLarge`（maxres）已自动改写为本端点地址**（配置了 `MEDIA_SERVER_PUBLIC_URL` 时），App 无需发版即可修复封面裂图；未配置公网基址时保持原始地址（本地开发）。
 
@@ -263,8 +267,9 @@ YouTube 缩略图代理：服务端代取 `i.ytimg.com` 图片并返回字节（
 YouTube 播放流中转：resolve 返回的 googlevideo 直链在国内不可达，resolve 响应里的 `options[].url`/`audioUrl` 已自动改写为本端点（随机 32 hex token → 原始直链的内存映射，TTL 6 小时）。播放器按原逻辑对该地址发 Range 请求，服务端代取 googlevideo 并透传字节（206/Content-Range 原样透传）。
 
 - resolve 与取流都发生在服务端（同一出口 IP），满足 googlevideo 直链的 IP 绑定要求；客户端不接触 googlevideo。
-- 该路径**绕过 75s API 超时包裹**（长视频流式传输），按客户端断开取消。
-- token 失效（过期/服务重启）返回 404，App 按"播放失败重新解析"处理即可。
+- 该路径**绕过 75s API 超时包裹**（长视频流式传输），按客户端断开取消；nginx 侧对该路径关闭代理缓冲并把读/写超时放宽到 1 小时。
+- 同一直链重复 resolve 复用同一 token，取流即视为一次使用（LRU 淘汰最久未用的条目，正在播放的不会被后续 resolve 挤出）。
+- token 失效（过期/服务重启）返回 404 `STREAM_UNAVAILABLE`（统一 JSON 错误包络），上游拉流失败返回 502 `UPSTREAM_ERROR`；App 按"播放失败重新解析"处理即可。
 - `Cache-Control: no-store`；HLS（m3u8）选项在代理模式下不出现在 resolve 结果中（分片逐段代理不在本端点职责内，DASH 直链 + 音轨合并已覆盖主要清晰度）。
 
 ### `GET /api/providers/youtube/resolve?id=<11字符视频ID>`
@@ -358,7 +363,7 @@ TV 所在网络与服务器出口完全不是一回事。服务端只提供候�
 
 ### `GET /api/app/download?variant=normal&v=<sha256 前 12 位>`
 
-下载 admin 发布并审查过的 Android TV App APK。`variant` 语义同上，非空时下载对应变体的 APK。
+下载 admin 发布并审查过的 Android TV App APK。`variant` 语义同上，非空时下载对应变体的 APK。清单文件不存在（未发布过更新）返回 404 `NOT_FOUND`；清单损坏/sha256 非法等服务端故障返回 503 `UPDATE_UNAVAILABLE`（与更新检查端点对齐，客户端应稍后重试而不是当作"没有更新"）。
 
 `v` 是版本令牌（manifest `sha256` 的前 12 位），由 `/api/app/update` 下发的 `apkUrl` 自动携带：同一版本重新打包也会变，所以 **带 `v` 的 URL 内容不可变**。`v` 与当前 manifest 不匹配（发版/重新打包后的旧地址）返回 **410 `APK_VERSION_GONE`**，客户端应重新检查更新，而不是下载一份 sha256 对不上的新包；缺省 `v` 的旧地址仍可下载但 `no-store`。匹配时服务端返回
 `Cache-Control: public, max-age=31536000, immutable` + `ETag`，可被 CDN/浏览器长缓存。缺省 `v` 或 `v` 与当前 manifest 不匹配（旧客户端/发版后的旧地址）时返回 `Cache-Control: no-store`，避免把旧 APK 发给新版本客户端。

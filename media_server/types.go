@@ -64,10 +64,6 @@ type VideosResponse struct {
 	Items    []VideoSummary  `json:"items"`
 }
 
-// SearchResponse 是 /api/search 的响应:在已审核(approved)目录数据中按关键词
-// 子串匹配(标题/简介/作者),跨分类去重。youtube 实时搜索端点
-// (/api/providers/youtube/search)复用本结构;Total 为 int64 是因为该端点透传
-// YouTube 的 pageInfo.totalResults,本地目录搜索的 total 在传入处做转换。
 // VideoCollectionInfo 是合集元信息;Total 是“已审核剧集”的数量,不是来源
 // 合集的全量集数(未过审的剧集不会出现在播放队列里)。
 type VideoCollectionInfo struct {
@@ -84,11 +80,15 @@ type VideoCollectionResponse struct {
 	Items        []VideoSummary       `json:"items"`
 }
 
+// SearchResponse 是 /api/search、youtube/bilibili 实时搜索共用的响应结构。
+// Page/PageSize 回显分页参数(omitempty:单页无翻页的 youtube 实时搜索不设置,
+// 响应体保持不变);不再有 nextPageToken——各端点均无翻页令牌。
 type SearchResponse struct {
-	Query         string         `json:"query"`
-	Total         int64          `json:"total"`
-	Items         []VideoSummary `json:"items"`
-	NextPageToken string         `json:"nextPageToken,omitempty"`
+	Query    string         `json:"query"`
+	Page     int            `json:"page,omitempty"`
+	PageSize int            `json:"pageSize,omitempty"`
+	Total    int64          `json:"total"`
+	Items    []VideoSummary `json:"items"`
 }
 
 type apiErrorBody struct {

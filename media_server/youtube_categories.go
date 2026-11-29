@@ -89,13 +89,15 @@ func (s *mediaServer) handleYouTubeCategoryVideos(w http.ResponseWriter, r *http
 	}
 	// 同搜索:缓存命中是内存操作,不消耗 per-IP 配额;只有真正打 yt-dlp 的
 	// 未命中请求才计数。旧顺序下连点同一个分类也会被"搜索过于频繁"拦住。
+	// 两个分支的 pageSize 都回显本次实际返回条数:ytsearch 单页条数由上游决定、
+	// 固定不超过请求值,回显请求值会让客户端按不存在的条数算分页。
 	if items, ok := s.peekYouTubeCategory(category); ok {
 		s.cacheStats.categoryHits.Add(1)
 		w.Header().Set("Cache-Control", "public, max-age=60")
 		s.writeJSON(w, http.StatusOK, VideosResponse{
 			Category: &public,
 			Page:     1,
-			PageSize: pageSize,
+			PageSize: len(items),
 			Total:    len(items),
 			Items:    items,
 		})
@@ -106,6 +108,8 @@ func (s *mediaServer) handleYouTubeCategoryVideos(w http.ResponseWriter, r *http
 		return
 	}
 	if !s.youtubeSearchLimiter.allow(clientIPFromRequest(r)) {
+		s.youtubeCircuit().releaseProbe()
+		w.Header().Set("Retry-After", "60")
 		s.writeError(w, &apiError{Status: http.StatusTooManyRequests, Code: "RATE_LIMITED", Message: "分类加载过于频繁，请稍后再试。"})
 		return
 	}
@@ -138,7 +142,7 @@ func (s *mediaServer) handleYouTubeCategoryVideos(w http.ResponseWriter, r *http
 	s.writeJSON(w, http.StatusOK, VideosResponse{
 		Category: &public,
 		Page:     1,
-		PageSize: pageSize,
+		PageSize: len(items),
 		Total:    len(items),
 		Items:    items,
 	})

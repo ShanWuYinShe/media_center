@@ -311,6 +311,7 @@ class ExtractVodBusyTest(unittest.TestCase):
             "ytsearch5:cats",
             single_video=False,
             timeout_seconds=server.SEARCH_TIMEOUT_SECONDS,
+            need_cookies=False,
         )
 
     def test_semaphore_released_on_failure(self):
