@@ -50,8 +50,8 @@ fun VideoCard(
     onLongClick: (() -> Unit)? = null,
     progress: Float? = null,
 ) {
-    // 不用 requiredWidth/requiredHeight 钉死尺寸——会让卡片在 CategoryVideosScreen
-    // 的 GridCells.Adaptive(280.dp) 里无法 fillMaxWidth，4K/平板上也会偏小。
+    // 不用 requiredWidth/requiredHeight 钉死尺寸——会让卡片在 PagedVideoGrid 的
+    // GridCells.Adaptive(240.dp) 里无法 fillMaxWidth，4K/平板上也会偏小。
     // 改用 aspectRatio 让卡片宽高比固定(16:10)，宽度交给父网格分配。
     Card(
         onClick = onClick,

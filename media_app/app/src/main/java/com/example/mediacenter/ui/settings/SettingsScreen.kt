@@ -182,9 +182,11 @@ fun SettingsScreen(onBack: () -> Unit) {
         )
     }
 
+    // 破坏性确认(清空记录/缓存)默认焦点给「取消」:误按 OK 只会关掉弹窗,
+    // 不会直接执行删除;要确认必须先左移到「确认」再按 OK。
     val confirmDialogFocus = remember { FocusRequester() }
     LaunchedEffect(confirmAction) {
-        if (confirmAction != null) confirmDialogFocus.requestFocus()
+        if (confirmAction != null) runCatching { confirmDialogFocus.requestFocus() }
     }
     confirmAction?.let { action ->
         AlertDialog(
@@ -199,11 +201,14 @@ fun SettingsScreen(onBack: () -> Unit) {
                         action.onConfirm()
                         confirmAction = null
                     },
-                    modifier = Modifier.focusRequester(confirmDialogFocus),
                 )
             },
             dismissButton = {
-                TvDialogButton(label = "取消", onClick = { confirmAction = null })
+                TvDialogButton(
+                    label = "取消",
+                    onClick = { confirmAction = null },
+                    modifier = Modifier.focusRequester(confirmDialogFocus),
+                )
             },
             containerColor = CardGray,
         )
@@ -325,8 +330,11 @@ fun SettingsScreen(onBack: () -> Unit) {
                             title = "清除断点续播记录",
                             message = "将删除保存的播放位置，下次播放不会自动续播。",
                             onConfirm = {
-                                PlaybackPositionStore.clear(context)
-                                feedback = "已清除"
+                                // SP 清空是磁盘 IO,移出主线程(与"查看日志"一致)。
+                                scope.launch {
+                                    withContext(Dispatchers.IO) { PlaybackPositionStore.clear(context) }
+                                    feedback = "已清除"
+                                }
                             },
                         )
                     },
@@ -340,8 +348,10 @@ fun SettingsScreen(onBack: () -> Unit) {
                             title = "清除观看历史",
                             message = "将清空首页的「继续观看」列表，播放位置记录保留。",
                             onConfirm = {
-                                WatchHistory.clear(context)
-                                feedback = "已清除"
+                                scope.launch {
+                                    withContext(Dispatchers.IO) { WatchHistory.clear(context) }
+                                    feedback = "已清除"
+                                }
                             },
                         )
                     },
@@ -355,8 +365,10 @@ fun SettingsScreen(onBack: () -> Unit) {
                             title = "清除搜索历史",
                             message = "将清空搜索页的「最近搜索」记录。",
                             onConfirm = {
-                                SearchHistory.clear(context)
-                                feedback = "已清除"
+                                scope.launch {
+                                    withContext(Dispatchers.IO) { SearchHistory.clear(context) }
+                                    feedback = "已清除"
+                                }
                             },
                         )
                     },

@@ -20,8 +20,9 @@ import androidx.compose.ui.platform.LocalContext
  * 正常态时忽略,避免打断正在进行的操作。
  *
  * API 24+ 用 registerDefaultNetworkCallback;API 23(minSdk)降级用
- * registerNetworkCallback(INTERNET 能力请求)。注意降级路径注册时会立即对
- * 当前可用网络回调一次 onAvailable——调用方在正常态忽略该回调,故无副作用。
+ * registerNetworkCallback(INTERNET 能力请求)。两条路径注册时都会立即对当前
+ * 可用网络回调一次 onAvailable(前者对既有默认网络同样立即回调)——调用方在
+ * 正常态忽略该回调,故无副作用。
  */
 @Composable
 fun NetworkRestoreEffect(onRestored: () -> Unit) {

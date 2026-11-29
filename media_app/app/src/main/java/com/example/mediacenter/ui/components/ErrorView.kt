@@ -7,6 +7,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -56,7 +57,9 @@ fun ErrorView(
                 TvActionButton(
                     label = "重试",
                     onClick = onRetry,
+                    // 与 EmptyStateView 同理:限最大宽度,按钮不再横贯整屏贴边。
                     modifier = Modifier
+                        .widthIn(max = 360.dp)
                         .focusRequester(resolvedFocus)
                         .then(
                             if (upFocusRequester != null) {

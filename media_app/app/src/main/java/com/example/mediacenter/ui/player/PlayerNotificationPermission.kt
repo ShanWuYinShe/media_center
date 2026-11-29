@@ -12,6 +12,10 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.ui.platform.LocalContext
 import androidx.core.content.ContextCompat
 import androidx.core.content.edit
+import com.example.mediacenter.util.BackgroundWork
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 /**
  * Android 13+ 通知权限:首次进入播放页时请求。
@@ -23,25 +27,34 @@ import androidx.core.content.edit
 internal fun PlayerNotificationPermission() {
     if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return
     val context = LocalContext.current
-    val prefs = context.getSharedPreferences(NOTIFICATION_PREFS, Context.MODE_PRIVATE)
+    // SharedPreferences 首次访问会在调用线程同步加载 XML:读写都放后台,
+    // 不在组合/主线程做磁盘 IO。
     val launcher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestPermission(),
     ) {
         // 拒绝只影响媒体通知,不打断播放;记录已询问,避免每次进播放页都弹窗。
-        prefs.edit { putBoolean(NOTIFICATION_PERMISSION_ASKED, true) }
+        BackgroundWork.scope.launch {
+            context.getSharedPreferences(NOTIFICATION_PREFS, Context.MODE_PRIVATE)
+                .edit { putBoolean(NOTIFICATION_PERMISSION_ASKED, true) }
+        }
     }
     LaunchedEffect(Unit) {
-        if (context is Activity &&
-            !prefs.getBoolean(NOTIFICATION_PERMISSION_ASKED, false) &&
-            ContextCompat.checkSelfPermission(
-                context,
+        val activity = context as? Activity ?: return@LaunchedEffect
+        val shouldAsk = withContext(Dispatchers.IO) {
+            val prefs = activity.getSharedPreferences(NOTIFICATION_PREFS, Context.MODE_PRIVATE)
+            val granted = ContextCompat.checkSelfPermission(
+                activity,
                 Manifest.permission.POST_NOTIFICATIONS,
-            ) != PackageManager.PERMISSION_GRANTED
-        ) {
-            // 先落标记再弹系统框:系统框被 Activity 重建打断时也不会反复打扰。
-            prefs.edit { putBoolean(NOTIFICATION_PERMISSION_ASKED, true) }
-            launcher.launch(Manifest.permission.POST_NOTIFICATIONS)
+            ) == PackageManager.PERMISSION_GRANTED
+            if (!prefs.getBoolean(NOTIFICATION_PERMISSION_ASKED, false) && !granted) {
+                // 先落标记再弹系统框:系统框被 Activity 重建打断时也不会反复打扰。
+                prefs.edit { putBoolean(NOTIFICATION_PERMISSION_ASKED, true) }
+                true
+            } else {
+                false
+            }
         }
+        if (shouldAsk) launcher.launch(Manifest.permission.POST_NOTIFICATIONS)
     }
 }
 

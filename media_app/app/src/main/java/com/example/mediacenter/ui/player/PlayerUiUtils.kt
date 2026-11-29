@@ -21,9 +21,6 @@ internal fun friendlyPlaybackError(error: PlaybackException): String = when {
     else -> "播放失败（错误码 ${error.errorCode}）"
 }
 
-// 焦点在进度条上时左右键的 seek 步长
-internal const val SEEK_STEP_MS = 10_000L
-
 internal const val AUTO_HIDE_DELAY_MS = 4000L
 
 /**

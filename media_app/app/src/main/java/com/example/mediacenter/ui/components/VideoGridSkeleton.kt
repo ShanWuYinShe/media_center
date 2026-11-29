@@ -23,6 +23,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import com.example.mediacenter.ui.theme.CardGray
 import com.example.mediacenter.ui.theme.CardShape
@@ -44,6 +45,8 @@ import com.example.mediacenter.util.DevicePerformance
 fun VideoGridSkeleton(
     modifier: Modifier = Modifier,
     itemCount: Int = 9,
+    // 与 [PagedVideoGrid] 同口径:外层已留边距的页面传 0,骨架与真实网格左右对齐。
+    horizontalContentPadding: Dp = ScreenHorizontalPadding,
 ) {
     // 低端盒子用静态骨架:呼吸动画每帧都要重绘,1-2GB 盒子把 GPU 留给首帧与滚动。
     val breath = if (DevicePerformance.isLowEnd) {
@@ -64,8 +67,8 @@ fun VideoGridSkeleton(
     LazyVerticalGrid(
         columns = GridCells.Adaptive(VideoGridMinWidth),
         contentPadding = PaddingValues(
-            start = ScreenHorizontalPadding,
-            end = ScreenHorizontalPadding,
+            start = horizontalContentPadding,
+            end = horizontalContentPadding,
             bottom = 32.dp,
         ),
         horizontalArrangement = Arrangement.spacedBy(CardSpacing),

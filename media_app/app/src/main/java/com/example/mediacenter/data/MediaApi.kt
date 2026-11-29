@@ -117,10 +117,6 @@ class MediaApi(
     )
 
     /**
-     * 服务端版本(设置页展示用)。/health 为公开端点,无需令牌;
-     * 失败返回 null(展示场景快速失败,不走重试放大延迟)。
-     */
-    /**
      * B 站**全站**实时搜索(GET /providers/bilibili/search)。
      *
      * 与目录搜索(/search 只查已审核 catalog)不同:这里走服务端的 B 站官方
@@ -145,6 +141,10 @@ class MediaApi(
      */
     suspend fun preferredIps(): PreferredIpsResponse = get(listOf("preferred-ips"))
 
+    /**
+     * 服务端版本(设置页展示用)。/health 为公开端点,无需令牌;
+     * 失败返回 null(展示场景快速失败,不走重试放大延迟)。
+     */
     suspend fun serverVersion(): String? = try {
         get<ServerHealth>(pathSegments = listOf("health")).version
     } catch (e: kotlinx.coroutines.CancellationException) {

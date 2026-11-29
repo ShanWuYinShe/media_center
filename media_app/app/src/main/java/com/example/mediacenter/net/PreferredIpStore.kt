@@ -96,8 +96,8 @@ internal object PreferredIpStore {
     }
 
     /**
-     * Application 启动时调用:[loadCached] 读本地缓存立刻可用，随后后台刷新。
-     * 幂等，重复调用只生效一次。
+     * Application 启动时调用:后台线程 [loadCached] 读本地缓存(读到前 DNS 先用内置兜底池)，
+     * 随后后台刷新。幂等，重复调用只生效一次。
      */
     fun initAsync(context: Context, baseUrl: String, fetcher: suspend () -> List<String>?) {
         if (refreshStarted) return
@@ -110,8 +110,10 @@ internal object PreferredIpStore {
             AppLog.i("PrefIp", "disabled: host of the configured server url is not whitelisted")
             return
         }
-        loadCached()
+        // 读缓存也放后台:SharedPreferences 首次访问会在调用线程同步加载 XML,
+        // initAsync 在 Application.onCreate 调用,不能占首帧。
         BackgroundWork.scope.launch {
+            loadCached()
             refreshMutex.withLock {
                 refresh()
             }

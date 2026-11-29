@@ -64,6 +64,7 @@ internal object PlaybackMediaCache {
     private const val MAX_PREFETCH_KEYS = 48
     private const val READ_BUFFER_BYTES = 64 * 1024
     private const val PROBE_TIMEOUT_MS = 3_000
+    private const val USER_AGENT_HEADER = "User-Agent"
 
     @Volatile
     private var cache: SimpleCache? = null
@@ -134,6 +135,9 @@ internal object PlaybackMediaCache {
         val option = result.options.firstOrNull() ?: return
         if (!isStreamCacheable(option)) return
         val appContext = context.applicationContext
+        // 直链所需的请求头随选项透传:B 站 Referer/Origin 由解析层写进 headers,
+        // YouTube 直链不需要;此前预取对任何源都硬塞 B 站 Referer,与播放侧口径不一。
+        val headers = option.headers
         val job = BackgroundWork.scope.launch {
             val cache = cache(appContext) ?: return@launch
             val videoUrl = (option.segments?.takeIf { it.size > 1 }?.first() ?: option.url)
@@ -141,14 +145,14 @@ internal object PlaybackMediaCache {
             // 会让尾部元数据在点播放后才就绪,首帧仍要等网络。
             coroutineScope {
                 if (videoUrl.isNotBlank()) {
-                    launch { prefetchSpan(cache, videoUrl, 0L, HEAD_BYTES, "head") }
+                    launch { prefetchSpan(cache, videoUrl, 0L, HEAD_BYTES, "head", headers) }
                 }
                 val audioUrl = option.audioUrl
                 if (!audioUrl.isNullOrBlank()) {
-                    launch { prefetchSpan(cache, audioUrl, 0L, HEAD_BYTES, "audio") }
+                    launch { prefetchSpan(cache, audioUrl, 0L, HEAD_BYTES, "audio", headers) }
                 } else if (shouldPrefetchTail(option) && videoUrl.isNotBlank()) {
                     launch {
-                        val totalBytes = probeContentLength(videoUrl) ?: return@launch
+                        val totalBytes = probeContentLength(videoUrl, headers) ?: return@launch
                         val tailBytes = minOf(TAIL_BYTES, totalBytes)
                         if (totalBytes > tailBytes + HEAD_BYTES) {
                             prefetchSpan(
@@ -157,6 +161,7 @@ internal object PlaybackMediaCache {
                                 totalBytes - tailBytes,
                                 tailBytes,
                                 "tail",
+                                headers,
                             )
                         }
                     }
@@ -235,12 +240,13 @@ internal object PlaybackMediaCache {
         position: Long,
         length: Long,
         tag: String,
+        headers: Map<String, String>,
     ) = withContext(Dispatchers.IO) {
         if (!markPrefetch(cache, url, position, length)) return@withContext
         val startedAtMs = System.currentTimeMillis()
         val dataSource = CacheDataSource.Factory()
             .setCache(cache)
-            .setUpstreamDataSourceFactory(prefetchUpstreamFactory())
+            .setUpstreamDataSourceFactory(prefetchUpstreamFactory(headers))
             .setCacheWriteDataSinkFactory(
                 CacheDataSink.Factory().setCache(cache).setFragmentSize(FRAGMENT_BYTES),
             )
@@ -282,21 +288,31 @@ internal object PlaybackMediaCache {
     }
 
 
-    private fun prefetchUpstreamFactory(): DefaultHttpDataSource.Factory =
+    /**
+     * 预取上游的请求头:UA 单独设置,其余作为默认请求属性(与 PlaybackService 同一拆法)。
+     * 选项没带 UA 时沿用 B 站 CDN 的 PC UA(各 CDN 对 Java 默认 UA 不友好)。
+     */
+    private fun prefetchUpstreamFactory(headers: Map<String, String>): DefaultHttpDataSource.Factory =
         DefaultHttpDataSource.Factory()
-            .setUserAgent(BILI_CDN_HEADERS.getValue("User-Agent"))
-            .setDefaultRequestProperties(BILI_CDN_HEADERS - "User-Agent")
+            .setUserAgent(headers[USER_AGENT_HEADER] ?: BILI_CDN_HEADERS.getValue(USER_AGENT_HEADER))
+            .setDefaultRequestProperties(headers - USER_AGENT_HEADER)
             .setAllowCrossProtocolRedirects(true)
 
-    /** 探测媒体总长度(用于尾部预取);失败返回 null。 */
-    private fun probeContentLength(url: String): Long? = runCatching {
+    /** 探测媒体总长度(用于尾部预取);失败返回 null。请求头与预取同源。 */
+    private fun probeContentLength(url: String, headers: Map<String, String>): Long? = runCatching {
         val connection = URL(url).openConnection() as HttpURLConnection
         try {
             connection.requestMethod = "GET"
             connection.connectTimeout = PROBE_TIMEOUT_MS
             connection.readTimeout = PROBE_TIMEOUT_MS
             connection.setRequestProperty("Range", "bytes=0-0")
-            BILI_CDN_HEADERS.forEach { (name, value) -> connection.setRequestProperty(name, value) }
+            connection.setRequestProperty(
+                USER_AGENT_HEADER,
+                headers[USER_AGENT_HEADER] ?: BILI_CDN_HEADERS.getValue(USER_AGENT_HEADER),
+            )
+            headers.forEach { (name, value) ->
+                if (name != USER_AGENT_HEADER) connection.setRequestProperty(name, value)
+            }
             val contentRange = connection.getHeaderField("Content-Range")
             contentRange?.substringAfterLast('/')?.toLongOrNull()
         } finally {

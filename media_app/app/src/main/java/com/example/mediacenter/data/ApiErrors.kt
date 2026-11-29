@@ -8,14 +8,6 @@ import javax.net.ssl.SSLException
 import kotlinx.serialization.Serializable
 
 /**
- * 网络错误分类与用户提示:从 MediaApi.kt 拆分。
- *
- * 电视盒子最常见的失败是 TLS 握手失败(设备时钟漂移导致证书校验不过,
- * 或老 Android 4.4 的 TLS 栈与服务端不兼容),其次是连接超时、DNS 失败。
- * 此处按异常类型归类,既用于日志(便于远程诊断),也驱动
- * [friendlyNetworkMessage] 给出更有针对性的用户提示。
- */
-/**
  * 对网络层 [IOException] 做分类,便于诊断"网络错误"的真实原因。
  *
  * 电视盒子最常见的失败是 TLS 握手失败(设备时钟漂移导致证书校验不过,

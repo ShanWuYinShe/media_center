@@ -43,11 +43,13 @@ class ApkInstaller(
     // 由 AppUpdateHolder 弹出「安装失败」+ 重试,不再静默停住。
     private val onInstallFailed: (String) -> Unit = {},
 ) {
-    private var installReceiver: BroadcastReceiver? = null
+    // 以下三个字段在调用方协程(写)与主线程 receiver(读)之间共享,必须 @Volatile:
+    // 否则 receiver 线程可能读到旧值,导致回退被重复发起或 pendingApk 看不到。
+    @Volatile private var installReceiver: BroadcastReceiver? = null
     // 本次安装的 APK:session 失败时要拿它发起兼容回退,因此随 commit 一起记住。
-    private var pendingApk: File? = null
+    @Volatile private var pendingApk: File? = null
     // 回退只尝试一次:失败结果会再次进 receiver,避免无限递归。
-    private var fallbackAttempted = false
+    @Volatile private var fallbackAttempted = false
     private val installAction = "${context.packageName}.INSTALL_RESULT"
     // 超时注销用主线程 Handler:BroadcastReceiver 注销本身线程安全,排期统一走主线程
     private val mainHandler = Handler(Looper.getMainLooper())

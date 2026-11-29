@@ -40,13 +40,4 @@ object PlaybackServiceKeepAlive {
             }
         }
     }
-
-    /** 立即停止(需要彻底退出播放会话时调用)。 */
-    fun stopNow(context: Context) {
-        stopJob?.cancel()
-        stopJob = null
-        runCatching {
-            context.applicationContext.stopService(Intent(context, PlaybackService::class.java))
-        }
-    }
 }

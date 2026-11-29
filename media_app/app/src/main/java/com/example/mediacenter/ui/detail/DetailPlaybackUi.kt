@@ -33,8 +33,10 @@ internal fun detailPlaybackUi(
     val active = tuned.options.firstOrNull()
     val qualityOptions = detailQualityOptions(result)
     val currentQn = active?.qn
-    val currentLabel = qualityOptions.firstOrNull { it.qn == currentQn }?.label
-        ?: active?.label?.takeIf { it.isNotBlank() }
+    // 按钮文案与播放页同一来源(流选项 label,如"1080P");可切换列表里的描述
+    // (如 B 站"高清 1080P")只用于 chips,没有流选项 label 时才兜底。
+    val currentLabel = active?.label?.takeIf { it.isNotBlank() }
+        ?: qualityOptions.firstOrNull { it.qn == currentQn }?.label
     val pages = result.pages
     val totalPages = pages.totalPages
     val pageIndex = if (totalPages > 1) {

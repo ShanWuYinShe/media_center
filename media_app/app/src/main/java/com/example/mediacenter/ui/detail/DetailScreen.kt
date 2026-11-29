@@ -29,6 +29,7 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.key
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -59,6 +60,7 @@ import com.example.mediacenter.data.playbackStorageKey
 import com.example.mediacenter.data.providerDisplayName
 import com.example.mediacenter.data.WatchEntry
 import com.example.mediacenter.data.WatchHistory
+import com.example.mediacenter.data.WatchHistoryCore
 import com.example.mediacenter.ui.components.TvActionButton
 import com.example.mediacenter.ui.components.TvChip
 import com.example.mediacenter.ui.components.TvDialogButton
@@ -150,7 +152,6 @@ fun DetailScreen(
         val playFocus = remember { FocusRequester() }
         val descFocus = remember { FocusRequester() }
         val firstQualityFocus = remember { FocusRequester() }
-        val firstEpisodeFocus = remember { FocusRequester() }
         var descOverflowed by remember(video.id) { mutableStateOf(false) }
         // 详情页上的手动选择:清晰度(qn)与分P下标。null = 跟随自动档/续播页。
         var selectedQualityQn by remember(video.id) { mutableStateOf<Int?>(null) }
@@ -255,10 +256,11 @@ fun DetailScreen(
                     var lastWatchedPage by remember(video.id) { mutableIntStateOf(0) }
                     var lastWatchedSeconds by remember(video.id) { mutableLongStateOf(0L) }
                     LaunchedEffect(video.id) {
-                        lastWatchedPage = withContext(Dispatchers.IO) { WatchHistory.pageOf(context, video.id) }
-                        lastWatchedSeconds = withContext(Dispatchers.IO) {
-                            WatchHistory.entries(context).firstOrNull { it.videoId == video.id }?.positionSeconds ?: 0L
-                        }
+                        // 页码与位置同出一份历史:只做一次 SP 读取 + JSON 解码
+                        // (旧实现 pageOf 与 entries 各解码一遍)。
+                        val entries = withContext(Dispatchers.IO) { WatchHistory.entries(context) }
+                        lastWatchedPage = WatchHistoryCore.pageOf(entries, video.id)
+                        lastWatchedSeconds = entries.firstOrNull { it.videoId == video.id }?.positionSeconds ?: 0L
                         val resumePage = resumePageIndex(video.id, provider, lastWatchedPage)
                         resumePosition = withContext(Dispatchers.IO) {
                             PlaybackPositionStore.resumePosition(
@@ -336,9 +338,53 @@ fun DetailScreen(
                     val currentPage = (selectedPageOverride ?: detailPlayback?.pageIndex ?: 0)
                         .coerceIn(0, maxOf(totalPages - 1, 0))
                     val currentQualityQn = selectedQualityQn ?: detailPlayback?.currentQualityQn
-                    // 手选清晰度后按钮文案要跟随选择(否则选了 720P 仍显示自动档的 360P)。
-                    val currentQualityLabel = qualityOptions.firstOrNull { it.qn == currentQualityQn }?.label
+                    // 手选清晰度后按钮文案要跟随选择(否则选了 720P 仍显示自动档的 360P);
+                    // 文案来源与播放页一致(流选项 label,如"1080P"),只有该档没有流选项
+                    // (B 站切档需重新解析)时才退回可切换列表里的描述。
+                    val currentQualityLabel = playbackInfo?.options
+                        ?.firstOrNull { it.qn == currentQualityQn }
+                        ?.label
+                        ?.takeIf { it.isNotBlank() }
+                        ?: qualityOptions.firstOrNull { it.qn == currentQualityQn }?.label
                         ?: detailPlayback?.currentQualityLabel
+
+                    // 选集动作(上一集/下一集/查看全部):边界动作不渲染,行内位置随当前集
+                    // 变化。每个 chip 用稳定 key + 专属 FocusRequester:按位置复用组合会让
+                    // 切集后焦点落到文案已变的 chip 上(第 1 集的"下一集"在第 2 集变成"上一集")。
+                    val episodeFocus = remember(video.id) {
+                        EpisodeActionLabels.associateWith { FocusRequester() }
+                    }
+                    var pendingEpisodeFocus by remember(video.id) { mutableStateOf<String?>(null) }
+                    val episodeActions = buildList<Pair<String, () -> Unit>> {
+                        if (currentPage > 0) {
+                            add(EpisodeActionPrevious to {
+                                pendingEpisodeFocus = EpisodeActionPrevious
+                                selectedPageOverride = currentPage - 1
+                            })
+                        }
+                        if (currentPage < totalPages - 1) {
+                            add(EpisodeActionNext to {
+                                pendingEpisodeFocus = EpisodeActionNext
+                                selectedPageOverride = currentPage + 1
+                            })
+                        }
+                        add(EpisodeActionShowAll to {
+                            pendingEpisodeFocus = EpisodeActionShowAll
+                            showEpisodeDialog = true
+                        })
+                    }
+                    // 播放按钮 DOWN 落到选集行首个 chip("查看全部"始终存在,列表不会为空);
+                    // 首个 chip 的 LEFT 回到播放按钮(2D 搜索默认会跳到左上角的返回键)。
+                    val firstEpisodeFocus = episodeFocus.getValue(episodeActions.first().first)
+                    LaunchedEffect(currentPage, showEpisodeDialog) {
+                        // 弹窗打开期间不动焦点;关闭(选中或取消)后再落回"查看全部"。
+                        if (showEpisodeDialog) return@LaunchedEffect
+                        val label = pendingEpisodeFocus ?: return@LaunchedEffect
+                        pendingEpisodeFocus = null
+                        // 同语义 chip 已不存在(末集没有"下一集")时退到始终存在的"查看全部"。
+                        val target = if (episodeActions.any { it.first == label }) label else EpisodeActionShowAll
+                        runCatching { episodeFocus.getValue(target).requestFocus() }
+                    }
 
                     // 主操作(播放)获得进入时焦点：简介溢出时上方还有"查看完整简介"按钮，
                     // 不指定焦点路径遥控器会先落在那里，多按一次才能到播放。
@@ -368,11 +414,12 @@ fun DetailScreen(
                                 BackgroundWork.scope.launch { WatchHistory.upsert(context, entry) }
                                 onPlay(currentPage, selectedQualityQn)
                             },
-                            // TV 详情主操作固定宽度:铺满右栏会变成一条横贯屏幕的蓝带,
-                            // 压过封面与标题的视觉重心;向上方向显式打通至披露按钮或返回键,
-                            // 向下进入清晰度/选集行(没有时保持默认焦点行为)。
+                            // TV 详情主操作固定 320dp:铺满右栏会变成一条横贯屏幕的蓝带,
+                            // 压过封面与标题的视觉重心;220dp 又放不下"继续播放 · 高清 1080P
+                            // 高码率"(≈287dp)会把清晰度省略掉。向上方向显式打通至披露按钮
+                            // 或返回键,向下进入清晰度/选集行(没有时保持默认焦点行为)。
                             modifier = Modifier
-                                .width(if (hintText != null) 220.dp else 300.dp)
+                                .width(320.dp)
                                 .focusRequester(playFocus)
                                 .focusProperties {
                                     up = if (descOverflowed) descFocus else backFocus
@@ -388,10 +435,15 @@ fun DetailScreen(
                                 label = "从头播放",
                                 primary = false,
                                 onClick = {
-                                    PlaybackPositionStore.remove(context, playbackStorageKey(video.id, currentPage))
-                                    PlaybackPositionStore.remove(context, video.id)
-                                    WatchHistory.resetProgress(context, video.id)
-                                    onPlay(0, selectedQualityQn)
+                                    // 清除断点与观看进度是 SP 写入,放应用级 IO 作用域(页面随即
+                                    // 跳走,rememberCoroutineScope 会被取消);记录清完再回主线程
+                                    // 起播,播放页异步读断点时不会又恢复旧进度。
+                                    BackgroundWork.scope.launch {
+                                        PlaybackPositionStore.remove(context, playbackStorageKey(video.id, currentPage))
+                                        PlaybackPositionStore.remove(context, video.id)
+                                        WatchHistory.resetProgress(context, video.id)
+                                        withContext(Dispatchers.Main) { onPlay(0, selectedQualityQn) }
+                                    }
                                 },
                                 modifier = Modifier
                                     .width(140.dp)
@@ -430,7 +482,9 @@ fun DetailScreen(
                                         selected = quality.qn == currentQualityQn,
                                         onClick = { selectedQualityQn = quality.qn },
                                         modifier = if (index == 0) {
-                                            Modifier.focusRequester(firstQualityFocus)
+                                            Modifier
+                                                .focusRequester(firstQualityFocus)
+                                                .focusProperties { left = playFocus }
                                         } else {
                                             Modifier
                                         },
@@ -441,17 +495,6 @@ fun DetailScreen(
                     }
                     if (hasEpisodes) {
                         Spacer(Modifier.height(6.dp))
-                        // 上一集/下一集在边界时不渲染;焦点固定给第一个出现的动作,
-                        // 播放按钮 DOWN 才能稳定落到选集行。
-                        val episodeActions = buildList<Pair<String, () -> Unit>> {
-                            if (currentPage > 0) {
-                                add("上一集" to { selectedPageOverride = currentPage - 1 })
-                            }
-                            if (currentPage < totalPages - 1) {
-                                add("下一集" to { selectedPageOverride = currentPage + 1 })
-                            }
-                            add("查看全部" to { showEpisodeDialog = true })
-                        }
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             Text(
                                 text = "选集 ${currentPage + 1}/${totalPages}",
@@ -462,15 +505,21 @@ fun DetailScreen(
                             )
                             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                 episodeActions.forEachIndexed { index, (label, action) ->
-                                    TvChip(
-                                        label = label,
-                                        onClick = action,
-                                        modifier = if (index == 0) {
-                                            Modifier.focusRequester(firstEpisodeFocus)
-                                        } else {
-                                            Modifier
-                                        },
-                                    )
+                                    key(label) {
+                                        TvChip(
+                                            label = label,
+                                            onClick = action,
+                                            modifier = Modifier
+                                                .focusRequester(episodeFocus.getValue(label))
+                                                .then(
+                                                    if (index == 0) {
+                                                        Modifier.focusProperties { left = playFocus }
+                                                    } else {
+                                                        Modifier
+                                                    },
+                                                ),
+                                        )
+                                    }
                                 }
                             }
                         }
@@ -492,6 +541,12 @@ fun DetailScreen(
         }
     }
 }
+
+// 选集行动作的稳定标识:既是组合 key,也是切集后焦点恢复的语义标签。
+private const val EpisodeActionPrevious = "上一集"
+private const val EpisodeActionNext = "下一集"
+private const val EpisodeActionShowAll = "查看全部"
+private val EpisodeActionLabels = listOf(EpisodeActionPrevious, EpisodeActionNext, EpisodeActionShowAll)
 
 /** 播放按钮文案:基础动作 + 当前清晰度(与 legacy 详情页口径一致,未解析到清晰度时只显示动作)。 */
 private fun buildPlayLabel(resume: Boolean, qualityLabel: String?): String = buildString {

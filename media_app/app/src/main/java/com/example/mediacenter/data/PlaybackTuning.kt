@@ -38,11 +38,12 @@ object PlaybackTuning {
         if (maxQn <= 0) return result
         val options = result.options
         if (options.size < 2) return result
-        val activeQn = options.first().qn ?: return result
+        // qn 是非空 Int(0 = 未知档位),不需要空判断。
+        val activeQn = options.first().qn
         if (activeQn <= maxQn) return result
         val preferred = options
-            .filter { it.qn != null && it.qn <= maxQn }
-            .maxByOrNull { it.qn ?: 0 }
+            .filter { it.qn <= maxQn }
+            .maxByOrNull { it.qn }
             ?: return result
         return result.copy(options = listOf(preferred) + options.filter { it.url != preferred.url })
     }
