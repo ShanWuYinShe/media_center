@@ -132,6 +132,7 @@ func (s *mediaServer) handleSearch(w http.ResponseWriter, r *http.Request) {
 		limiter = defaultSearchLimiter
 	}
 	if !limiter.allow(clientIPFromRequest(r)) {
+		w.Header().Set("Retry-After", "60")
 		s.writeError(w, &apiError{Status: http.StatusTooManyRequests, Code: "RATE_LIMITED", Message: "请求过于频繁,请稍后再试。"})
 		return
 	}
@@ -166,7 +167,7 @@ func (s *mediaServer) handleSearch(w http.ResponseWriter, r *http.Request) {
 	for _, cv := range items {
 		summaries = append(summaries, s.summaryFromCatalogVideo(cv))
 	}
-	s.writeJSON(w, http.StatusOK, SearchResponse{Query: query, Total: int64(total), Items: summaries})
+	s.writeJSON(w, http.StatusOK, SearchResponse{Query: query, Page: page, PageSize: pageSize, Total: int64(total), Items: summaries})
 }
 
 // handleProviderRoute 按 /api/providers/{provider}/... 后续路径分发。
@@ -232,7 +233,6 @@ func (s *mediaServer) handleVideoCollection(w http.ResponseWriter, r *http.Reque
 		return
 	}
 	resp.Collection = &VideoCollectionInfo{ID: queue.ID, Title: queue.Title, Total: len(queue.Items)}
-	resp.CurrentIndex = queue.CurrentIndex
 	// 队列只用于"播完自动下一集",客户端不需要整季完整列表;超大合集(数百集)
 	// 全量下发会让响应体随集数线性增长、客户端也可能一次性预取过多。上限 500
 	// 集足够覆盖真实剧集,同时给响应体一个硬边界(Total 仍回真实总数)。
@@ -241,6 +241,13 @@ func (s *mediaServer) handleVideoCollection(w http.ResponseWriter, r *http.Reque
 			break
 		}
 		resp.Items = append(resp.Items, s.summaryFromCatalogVideo(cv))
+	}
+	// 当前视频落在被截断的部分时,下标会指向 Items 之外;置 -1 让客户端按
+	// "不在队列"处理(静默不连播),而不是数组越界。
+	if queue.CurrentIndex >= len(resp.Items) {
+		resp.CurrentIndex = -1
+	} else {
+		resp.CurrentIndex = queue.CurrentIndex
 	}
 	s.writeJSON(w, http.StatusOK, resp)
 }

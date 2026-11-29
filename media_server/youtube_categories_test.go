@@ -73,7 +73,8 @@ func TestYouTubeCategoryVideosHTTP(t *testing.T) {
 		`"total":1`,
 		`"id":"jNQXAC9IVRw"`,
 		`"title":"jawed: Me at the zoo"`,
-		`"pageSize":20`,
+		// pageSize 回显实际返回条数(单条假上游),而不是请求值 20。
+		`"pageSize":1`,
 	} {
 		if !strings.Contains(rec.Body.String(), want) {
 			t.Errorf("response missing %s:\n%s", want, rec.Body.String())

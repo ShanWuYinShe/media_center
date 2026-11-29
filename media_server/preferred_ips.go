@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"net"
 	"net/http"
 	"regexp"
 	"strings"
@@ -51,6 +52,69 @@ var preferredIPSeeds = []string{
 	"172.67.133.68",
 	"104.25.34.117",
 	"104.27.39.54",
+}
+
+// cloudflareIPv4Ranges / cloudflareIPv6Ranges 是 Cloudflare 官方 anycast 段
+// (cloudflare.com/ips-v4 与 ips-v6),与 deploy/nginx/fetch-cloudflare-ips.sh 的
+// 内置兜底段同源。公共优选源抽出的 IPv4 只有落在这些段内才进池:优选源页面
+// 常夹带源站自身/统计脚本/广告的 IP,非 CF 段的地址客户端连上也到不了本站,
+// 只会浪费测速轮次。IPv6 段本端点暂不下发,列出以便与 IPv4 表同步维护。
+var (
+	cloudflareIPv4Ranges = []string{
+		"173.245.48.0/20",
+		"103.21.244.0/22",
+		"103.22.200.0/22",
+		"103.31.4.0/22",
+		"141.101.64.0/18",
+		"108.162.192.0/18",
+		"190.93.240.0/20",
+		"188.114.96.0/20",
+		"197.234.240.0/22",
+		"198.41.128.0/17",
+		"162.158.0.0/15",
+		"104.16.0.0/13",
+		"104.24.0.0/14",
+		"172.64.0.0/13",
+		"131.0.72.0/22",
+	}
+	cloudflareIPv6Ranges = []string{
+		"2400:cb00::/32",
+		"2606:4700::/32",
+		"2803:f800::/32",
+		"2405:b500::/32",
+		"2405:8100::/32",
+		"2a06:98c0::/29",
+		"2c0f:f248::/32",
+	}
+	cloudflareIPv4Nets = mustParseCIDRs(cloudflareIPv4Ranges)
+)
+
+// mustParseCIDRs 把段表解析成前缀树;段表是编译期常量,写错即编程错误,启动即暴露。
+func mustParseCIDRs(cidrs []string) []*net.IPNet {
+	nets := make([]*net.IPNet, 0, len(cidrs))
+	for _, cidr := range cidrs {
+		_, ipNet, err := net.ParseCIDR(cidr)
+		if err != nil {
+			panic("preferred ips: invalid cloudflare cidr " + cidr + ": " + err.Error())
+		}
+		nets = append(nets, ipNet)
+	}
+	return nets
+}
+
+// isCloudflareIPv4 判断 IPv4 字面量是否落在 Cloudflare anycast 段内
+// (非 IPv4 字面量一律 false)。
+func isCloudflareIPv4(value string) bool {
+	ip := net.ParseIP(value)
+	if ip == nil || ip.To4() == nil {
+		return false
+	}
+	for _, ipNet := range cloudflareIPv4Nets {
+		if ipNet.Contains(ip) {
+			return true
+		}
+	}
+	return false
 }
 
 // preferredIPSources 是公共优选 IP 源。只收「纯文本 IP 列表」形态:
@@ -172,7 +236,11 @@ func (p *preferredIPPool) collect(ctx context.Context) ([]string, bool) {
 			continue
 		}
 		anySourceOK = true
-		for _, ip := range preferredIPv4Pattern.FindAllString(body, preferredIPsMaxItems) {
+		// 扫完整段文本再按 CF 段过滤:先截断再过滤会让非 CF 的 IP 白占名额。
+		for _, ip := range preferredIPv4Pattern.FindAllString(body, -1) {
+			if !isCloudflareIPv4(ip) {
+				continue
+			}
 			if add(ip) {
 				return collected, true
 			}

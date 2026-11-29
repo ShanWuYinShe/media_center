@@ -23,12 +23,13 @@ import (
 // public/immutable,同一封面在边缘与客户端只回源一次。
 //
 // **内存占用**:media_server 容器只有 64M(GOMEMLIMIT=48MiB),LRU 上限
-// 96 条、单张上限 1MiB,hq/sd 通常 10~30KB,maxres 可达 100~300KB,
-// 最坏 ~20MiB 仍留余量;命中率不足时只是多回源,不影响正确性。
+// 48 条、单张上限 512KiB,最坏 24MiB 给其余缓存与 SQLite 页缓存留余量;
+// hq/sd 通常 10~30KB,maxres(1280px)通常 100~300KB,上限只截真正的异常图。
+// 命中率不足时只是多回源(边缘 CF 缓存吸收重复请求),不影响正确性。
 const (
-	youtubeThumbMaxBytes    = 1 << 20
-	youtubeThumbFetchTimout = 6 * time.Second
-	youtubeThumbCacheMax    = 96
+	youtubeThumbMaxBytes     = 512 << 10
+	youtubeThumbFetchTimeout = 6 * time.Second
+	youtubeThumbCacheMax     = 48
 	// 客户端/边缘缓存 7 天:缩略图内容按 videoID 基本不变。
 	youtubeThumbClientCacheSeconds = 7 * 24 * 3600
 
@@ -139,7 +140,7 @@ type youtubeThumbProxy struct {
 
 func newYouTubeThumbProxy() *youtubeThumbProxy {
 	return &youtubeThumbProxy{
-		client: &http.Client{Timeout: youtubeThumbFetchTimout},
+		client: &http.Client{Timeout: youtubeThumbFetchTimeout},
 		cache:  newYouTubeThumbCache(youtubeThumbCacheMax),
 	}
 }
@@ -161,10 +162,12 @@ func (p *youtubeThumbProxy) fetch(ctx context.Context, videoID string, quality s
 		if err != nil {
 			continue
 		}
-		data, readErr := io.ReadAll(io.LimitReader(resp.Body, youtubeThumbMaxBytes))
+		// 多读 1 字节识别超限:LimitReader 读满上限时无法区分"刚好"与"还有更多",
+		// 把被截断的半张图缓存起来会让客户端一直拿到损坏图片。
+		data, readErr := io.ReadAll(io.LimitReader(resp.Body, youtubeThumbMaxBytes+1))
 		resp.Body.Close()
-		if readErr != nil || resp.StatusCode != http.StatusOK || len(data) == 0 {
-			// 404/空:试下一个候选。
+		if readErr != nil || resp.StatusCode != http.StatusOK || len(data) == 0 || len(data) > youtubeThumbMaxBytes {
+			// 404/空/超限:试下一个候选。
 			continue
 		}
 		return data
@@ -172,30 +175,27 @@ func (p *youtubeThumbProxy) fetch(ctx context.Context, videoID string, quality s
 	return nil
 }
 
-// serve 完成一次缩略图代理响应。
-func (p *youtubeThumbProxy) serve(w http.ResponseWriter, r *http.Request, videoID, quality string) {
-	key := videoID + "/" + quality
+// cached 返回缓存命中的图片字节(命中即刷新 LRU 顺序)。
+func (p *youtubeThumbProxy) cached(key string) ([]byte, bool) {
 	p.mu.Lock()
-	data, ok := p.cache.get(key)
-	p.mu.Unlock()
-	if ok {
-		w.Header().Set("Content-Type", "image/jpeg")
-		w.Header().Set("Cache-Control", fmt.Sprintf("public, max-age=%d, immutable", youtubeThumbClientCacheSeconds))
-		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write(data)
-		return
-	}
+	defer p.mu.Unlock()
+	return p.cache.get(key)
+}
 
-	data = p.fetch(r.Context(), videoID, quality)
+// fetchAndCache 回源取图并写入缓存;全部候选失败返回 false。
+func (p *youtubeThumbProxy) fetchAndCache(ctx context.Context, videoID, quality string) ([]byte, bool) {
+	data := p.fetch(ctx, videoID, quality)
 	if data == nil {
-		// 全候选失败:短暂 no-store,避免把失败钉在边缘缓存上。
-		w.Header().Set("Cache-Control", "no-store")
-		writeJSONStatus(w, http.StatusNotFound, map[string]string{"error": "thumbnail unavailable"})
-		return
+		return nil, false
 	}
 	p.mu.Lock()
-	p.cache.put(key, data)
+	p.cache.put(videoID+"/"+quality, data)
 	p.mu.Unlock()
+	return data, true
+}
+
+// writeThumbImage 写出一张已取回的图片(边缘/客户端长缓存)。
+func writeThumbImage(w http.ResponseWriter, data []byte) {
 	w.Header().Set("Content-Type", "image/jpeg")
 	w.Header().Set("Cache-Control", fmt.Sprintf("public, max-age=%d, immutable", youtubeThumbClientCacheSeconds))
 	w.WriteHeader(http.StatusOK)
@@ -213,9 +213,11 @@ func youtubeThumbURL(publicBase, videoID, quality string) string {
 
 // handleYouTubeThumb 实现 GET /api/providers/youtube/thumb/{videoID}/{quality}.jpg
 //
-// 公开图片、无鉴权(URL 形态固定,不是开放代理);Responses 可被 CF/客户端长缓存。
+// 公开图片、无鉴权(URL 形态固定,不是开放代理);响应可被 CF/客户端长缓存。
 // 带 per-IP 限流:每个 miss 都是一次服务端到 googlevideo 的回源,无限流会把本端点
 // 当成免费图片 CDN 刷爆带宽(CF 只缓存被请求过的图,新 ID 全部回源)。
+// 限流放在缓存查找之后:命中是纯内存操作不计配额,反复刷同一屏封面不会 429
+// (与搜索/分类/resolve 的"命中不扣配额"口径一致)。
 func (s *mediaServer) handleYouTubeThumb(w http.ResponseWriter, r *http.Request, videoID, file string) {
 	quality, ok := isValidYouTubeThumbQuality(file)
 	if !ok || !isValidYouTubeVideoID(videoID) {
@@ -224,6 +226,10 @@ func (s *mediaServer) handleYouTubeThumb(w http.ResponseWriter, r *http.Request,
 	}
 	if s.youtubeThumb == nil {
 		s.writeError(w, &apiError{Status: http.StatusServiceUnavailable, Code: "NOT_CONFIGURED", Message: "服务端未启用缩略图代理。"})
+		return
+	}
+	if data, ok := s.youtubeThumb.cached(videoID + "/" + quality); ok {
+		writeThumbImage(w, data)
 		return
 	}
 	limiter := s.youtubeThumbLimiter
@@ -235,5 +241,11 @@ func (s *mediaServer) handleYouTubeThumb(w http.ResponseWriter, r *http.Request,
 		s.writeError(w, &apiError{Status: http.StatusTooManyRequests, Code: "RATE_LIMITED", Message: "请求过于频繁,请稍后再试。"})
 		return
 	}
-	s.youtubeThumb.serve(w, r, videoID, quality)
+	data, ok := s.youtubeThumb.fetchAndCache(r.Context(), videoID, quality)
+	if !ok {
+		// 全候选失败:错误包络自带 no-store,避免把失败钉在边缘缓存上。
+		writeErrorEnvelope(w, &apiError{Status: http.StatusNotFound, Code: "THUMBNAIL_UNAVAILABLE", Message: "缩略图不可用。"})
+		return
+	}
+	writeThumbImage(w, data)
 }

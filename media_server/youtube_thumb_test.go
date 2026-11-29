@@ -69,7 +69,8 @@ func TestHandleYouTubeThumbRateLimited(t *testing.T) {
 	defer upstream.Close()
 
 	s := newThumbTestServer(t, upstream)
-	// 覆盖成极小限额,验证 429 路径。
+	// 覆盖成极小限额:第一次 miss 消耗掉唯一配额;同一张图再来是缓存命中,
+	// 不计配额仍 200;只有新的 miss(另一个视频 ID)才 429。
 	s.youtubeThumbLimiter = newIPWindowLimiter(1, time.Minute)
 	rec := httptest.NewRecorder()
 	s.handleYouTubeThumb(rec, httptest.NewRequest(http.MethodGet, "/api/providers/youtube/thumb/jNQXAC9IVRw/hq.jpg", nil), "jNQXAC9IVRw", "hq.jpg")
@@ -78,10 +79,15 @@ func TestHandleYouTubeThumbRateLimited(t *testing.T) {
 	}
 	rec2 := httptest.NewRecorder()
 	s.handleYouTubeThumb(rec2, httptest.NewRequest(http.MethodGet, "/api/providers/youtube/thumb/jNQXAC9IVRw/hq.jpg", nil), "jNQXAC9IVRw", "hq.jpg")
-	if rec2.Code != http.StatusTooManyRequests {
-		t.Fatalf("second request = %d, want 429", rec2.Code)
+	if rec2.Code != http.StatusOK {
+		t.Fatalf("cache hit must bypass rate limit, got %d body=%s", rec2.Code, rec2.Body.String())
 	}
-	if ra := rec2.Header().Get("Retry-After"); ra == "" {
+	rec3 := httptest.NewRecorder()
+	s.handleYouTubeThumb(rec3, httptest.NewRequest(http.MethodGet, "/api/providers/youtube/thumb/dQw4w9WgXcQ/hq.jpg", nil), "dQw4w9WgXcQ", "hq.jpg")
+	if rec3.Code != http.StatusTooManyRequests {
+		t.Fatalf("cache miss beyond quota = %d, want 429", rec3.Code)
+	}
+	if ra := rec3.Header().Get("Retry-After"); ra == "" {
 		t.Fatalf("429 must carry Retry-After")
 	}
 }

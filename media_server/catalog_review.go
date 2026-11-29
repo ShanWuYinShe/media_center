@@ -117,11 +117,10 @@ type PendingReviewsOptions struct {
 	Limit      int    // <=0 不限
 }
 
-// ListMembers 返回某分类下指定状态的成员(status="" 表示所有状态),附带视频元数据与
-// 审校字段。排序与 ApprovedForCategory 一致(置顶 > 人工序 > 分数 > native_id),
-// 这样审校界面看到的顺序即上线后排前的顺序。categoryID="" 表示所有分类,limit<=0 不限;
-// offset>=0 时跳过前 offset 条(分页用)。
-func (c *Catalog) ListMembers(categoryID, status string, limit, offset int) ([]PendingReviewItem, error) {
+// memberListSQL 构造 ListMembers/EachMember 共用的成员查询:过滤条件与排序只有
+// 一份定义,保证审校界面与导出看到同一顺序。limit<=0 不限;offset>=0 时跳过前
+// offset 条(分页用)。
+func memberListSQL(categoryID, status string, limit, offset int) (string, []any, error) {
 	var (
 		query strings.Builder
 		args  []any
@@ -138,7 +137,7 @@ WHERE 1=1`)
 	}
 	if status = strings.TrimSpace(status); status != "" {
 		if !validMemberStatus(status) {
-			return nil, fmt.Errorf("list members: invalid status: %q", status)
+			return "", nil, fmt.Errorf("list members: invalid status: %q", status)
 		}
 		query.WriteString(" AND m.status = ?")
 		args = append(args, status)
@@ -152,39 +151,89 @@ WHERE 1=1`)
 			args = append(args, offset)
 		}
 	}
-	rows, err := c.db.Query(query.String(), args...)
+	return query.String(), args, nil
+}
+
+// memberRowScanner 是 scanMemberRow 需要的最小扫描接口(*sql.Rows 满足)。
+type memberRowScanner interface {
+	Scan(dest ...any) error
+}
+
+// scanMemberRow 把一行成员查询结果扫描成 PendingReviewItem。
+func scanMemberRow(row memberRowScanner) (PendingReviewItem, error) {
+	var it PendingReviewItem
+	var creators sql.NullString
+	var description, year, thumb, source, statusVal, reason, reviewer, reviewedAt sql.NullString
+	var duration, score sql.NullInt64
+	var pinned int64
+	if err := row.Scan(
+		&it.Provider, &it.NativeID, &it.Title, &description, &creators, &duration, &year, &thumb, &source,
+		&it.CategoryID, &statusVal, &score, &pinned, &it.Rank, &reason, &reviewer, &reviewedAt,
+	); err != nil {
+		return PendingReviewItem{}, fmt.Errorf("scan member: %w", err)
+	}
+	it.Description = description.String
+	it.Year = year.String
+	it.ThumbnailURL = thumb.String
+	it.SourceURL = source.String
+	it.DurationSec = duration.Int64
+	it.Creators = decodeCreators(creators.String)
+	it.Status = statusVal.String
+	it.Score = int(score.Int64)
+	it.Pinned = pinned != 0
+	it.Reason = reason.String
+	it.Reviewer = reviewer.String
+	it.ReviewedAt = reviewedAt.String
+	return it, nil
+}
+
+// ListMembers 返回某分类下指定状态的成员(status="" 表示所有状态),附带视频元数据与
+// 审校字段。排序与 ApprovedForCategory 一致(置顶 > 人工序 > 分数 > native_id),
+// 这样审校界面看到的顺序即上线后排前的顺序。categoryID="" 表示所有分类,limit<=0 不限;
+// offset>=0 时跳过前 offset 条(分页用)。
+func (c *Catalog) ListMembers(categoryID, status string, limit, offset int) ([]PendingReviewItem, error) {
+	query, args, err := memberListSQL(categoryID, status, limit, offset)
+	if err != nil {
+		return nil, err
+	}
+	rows, err := c.db.Query(query, args...)
 	if err != nil {
 		return nil, fmt.Errorf("query members: %w", err)
 	}
 	defer rows.Close()
 	var out []PendingReviewItem
 	for rows.Next() {
-		var it PendingReviewItem
-		var creators sql.NullString
-		var description, year, thumb, source, statusVal, reason, reviewer, reviewedAt sql.NullString
-		var duration, score sql.NullInt64
-		var pinned int64
-		if err := rows.Scan(
-			&it.Provider, &it.NativeID, &it.Title, &description, &creators, &duration, &year, &thumb, &source,
-			&it.CategoryID, &statusVal, &score, &pinned, &it.Rank, &reason, &reviewer, &reviewedAt,
-		); err != nil {
-			return nil, fmt.Errorf("scan member: %w", err)
+		it, err := scanMemberRow(rows)
+		if err != nil {
+			return nil, err
 		}
-		it.Description = description.String
-		it.Year = year.String
-		it.ThumbnailURL = thumb.String
-		it.SourceURL = source.String
-		it.DurationSec = duration.Int64
-		it.Creators = decodeCreators(creators.String)
-		it.Status = statusVal.String
-		it.Score = int(score.Int64)
-		it.Pinned = pinned != 0
-		it.Reason = reason.String
-		it.Reviewer = reviewer.String
-		it.ReviewedAt = reviewedAt.String
 		out = append(out, it)
 	}
 	return out, rows.Err()
+}
+
+// EachMember 按 ListMembers 同一口径(不限分页)逐条回调成员,供全量导出流式写出:
+// 内存里任意时刻只保留当前一条,不必先攒出完整切片。
+func (c *Catalog) EachMember(categoryID, status string, fn func(PendingReviewItem) error) error {
+	query, args, err := memberListSQL(categoryID, status, 0, 0)
+	if err != nil {
+		return err
+	}
+	rows, err := c.db.Query(query, args...)
+	if err != nil {
+		return fmt.Errorf("query members: %w", err)
+	}
+	defer rows.Close()
+	for rows.Next() {
+		it, err := scanMemberRow(rows)
+		if err != nil {
+			return err
+		}
+		if err := fn(it); err != nil {
+			return err
+		}
+	}
+	return rows.Err()
 }
 
 // CountMembers 统计与 ListMembers 相同过滤范围(category/status)的成员总数,

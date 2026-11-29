@@ -47,10 +47,10 @@ type mediaServer struct {
 	// 凭证端点 per-IP 限流(独立于崩溃上报限流器)。
 	credentialsLimiter *ipWindowLimiter
 	// 搜索端点 per-IP 限流:公开匿名端点中最重的一个(count+list 两次全表
-	// LIKE 扫描,单 SQLite 连接串行化),必须挡住脚本化滥用。
+	// LIKE 扫描,各占一个 SQLite 连接),必须挡住脚本化滥用。
 	searchLimiter *ipWindowLimiter
-	// 搜索并发闸门:MaxOpenConns(1) 下搜索排队无收益,只会拖垮目录浏览
-	// 主链路;满载快速 503,不让恶意并发灌满连接等待队列。
+	// 搜索并发闸门:搜索是两次全表 LIKE 扫描,并发搜索只会拖垮目录浏览
+	// 主链路;满载快速 503,不让恶意并发占满连接池。
 	searchGate chan struct{}
 	// youtube 实时端点客户端与独立限流(yt-dlp 进程资源与 YouTube 风控,见 youtube.go)。
 	yt                    *ytClient
@@ -101,6 +101,12 @@ type mediaServer struct {
 	credentials     []ProviderCredential
 	credsStat       fs.FileInfo
 	credentialsPath string
+
+	// App 更新通道健康状态缓存(见 app_update.go):/healthz 每次只 stat 清单文件,
+	// mtime/size 未变就复用上次解析结果,不再反复读文件 + 解析 + stat APK。
+	appUpdateHealthMu     sync.Mutex
+	appUpdateHealthStat   fs.FileInfo
+	appUpdateHealthResult string
 }
 
 // currentCredentials 返回凭证快照;文件变化时懒重载。
@@ -140,8 +146,8 @@ const credentialsPerMinuteLimit = 30
 // 匿名可达且每次请求做两次全表 LIKE 扫描,是最重的公开端点,必须限流。
 const searchPerMinuteLimit = 30
 
-// 搜索并发上限:catalog 用单 SQLite 连接(SetMaxOpenConns(1)),并发搜索只会
-// 在连接上排队并拖累全部公开 API;超载快速失败,保护目录浏览主链路。
+// 搜索并发上限:每次搜索做两次全表 LIKE 扫描并各占一个 SQLite 连接,并发搜索
+// 会拖累全部公开 API;超载快速失败,保护目录浏览主链路。
 const maxConcurrentSearches = 4
 
 // defaultSearchLimiter/defaultSearchGate 是进程级默认防线:main() 构造时已显式
@@ -192,13 +198,6 @@ func main() {
 	// YouTube 实时结果的封面 URL 改写为本机代理地址(需公网基址;未配置时
 	// 保持 i.ytimg.com 原始地址,即本地开发行为不变)。
 	server.yt.publicBase = config.PublicBaseURL
-	// 后台刷新优选 IP 候选池(公共源在境外，由服务器拉取后下发；失败保留种子池)。
-	server.preferredIPs.start(context.Background())
-	if config.VODExtractorURL != "" {
-		log.Printf("youtube resolve enabled (vod extractor at %s)", config.VODExtractorURL)
-		// 后台轮流预热分类/热词,让分类页与热词搜索走缓存;不阻塞启动。
-		server.startYouTubeCacheWarmer()
-	}
 
 	if config.CredentialsPath != "" {
 		if creds, err := loadCredentials(config.CredentialsPath); err != nil {
@@ -238,7 +237,9 @@ func main() {
 	}
 
 	if *catalogReview {
-		if server.catalog == nil {
+		// 生产路径只写原子槽 catalogPtr(见 catalog_reopen.go),直接读 server.catalog
+		// 字段永远得到 nil,子命令会必败;catalogHandle 兼容两种构造方式。
+		if server.catalogHandle() == nil {
 			log.Fatalf("catalog review requires a catalog db (set MEDIA_SERVER_CATALOG_DB)")
 		}
 		opts := ReviewOptions{
@@ -255,16 +256,27 @@ func main() {
 	}
 
 	if *catalogConsolidate {
-		if server.catalog == nil {
+		catalog := server.catalogHandle()
+		if catalog == nil {
 			log.Fatalf("catalog consolidate requires a catalog db (set MEDIA_SERVER_CATALOG_DB)")
 		}
 		log.Printf("consolidating page entries in catalog (db=%s)…", config.CatalogDBPath)
-		groups, deleted, created, err := server.catalog.ConsolidatePages()
+		groups, deleted, created, err := catalog.ConsolidatePages()
 		if err != nil {
 			log.Fatalf("catalog consolidate: %v", err)
 		}
 		log.Printf("consolidation done: %d groups processed, %d _pN records deleted, %d base videos created", groups, deleted, created)
 		return
+	}
+
+	// 后台网络循环只在真正启动 HTTP 服务时拉起:CLI 子命令(review/consolidate)
+	// 跑完即退出,不应在后台打公共优选源或预热 YouTube 缓存。
+	// 后台刷新优选 IP 候选池(公共源在境外，由服务器拉取后下发；失败保留种子池)。
+	server.preferredIPs.start(context.Background())
+	if config.VODExtractorURL != "" {
+		log.Printf("youtube resolve enabled (vod extractor at %s)", config.VODExtractorURL)
+		// 后台轮流预热分类/热词,让分类页与热词搜索走缓存;不阻塞启动。
+		server.startYouTubeCacheWarmer()
 	}
 
 	addr := fmt.Sprintf("%s:%s", config.Host, config.Port)
@@ -329,6 +341,13 @@ func (s *mediaServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		s.handleYouTubeStream(w, r, strings.TrimPrefix(r.URL.Path, "/api/providers/youtube/stream/"))
 		return
 	}
+	// catalog 全量导出是逐条写出的流式 JSON(见 handleInternalExport),同样不能被
+	// 超时包裹整体缓冲:64M 容器导出数万条时整份响应会堆在内存里。鉴权仍在
+	// handleInternal 内完成。
+	if r.Method == http.MethodGet && r.URL.Path == "/internal/catalog/export" {
+		s.handleInternal(w, r)
+		return
+	}
 	newAPITimeoutHandler(apiTimeout, http.HandlerFunc(s.serveAPI)).ServeHTTP(w, r)
 }
 
@@ -366,9 +385,12 @@ func (s *mediaServer) serveAPI(w http.ResponseWriter, r *http.Request) {
 			status = http.StatusServiceUnavailable
 			payload["status"] = "degraded"
 			payload["catalog"] = "error"
-			if err := s.catalogErrorMessage(); err != nil {
-				// 具体原因只给探针/运维看(可能含路径),便于判断是磁盘/权限还是锁冲突。
-				payload["catalogError"] = err.Error()
+			// 错误原文可能含数据库路径,只回给容器 healthcheck 用的 /health;
+			// 公开可达的 /healthz 与 /api/health 只给 catalog=error 状态。
+			if r.URL.Path == "/health" {
+				if err := s.catalogErrorMessage(); err != nil {
+					payload["catalogError"] = err.Error()
+				}
 			}
 		case "disabled":
 			payload["catalog"] = "disabled"

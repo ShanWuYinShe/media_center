@@ -8,6 +8,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"time"
@@ -70,14 +71,26 @@ func OpenCatalog(path string) (*Catalog, error) {
 			"journal_mode(WAL)",
 			"foreign_keys(ON)",
 		},
+		// 事务一律 BEGIN IMMEDIATE:写事务在开始时就取得写锁,竞争方按
+		// busy_timeout 排队;DEFERRED 事务先读后写时,若期间有其他写者提交,
+		// WAL 下会直接报 SQLITE_BUSY_SNAPSHOT 且 busy_timeout 不生效。
+		"_txlock": []string{"immediate"},
 	}
 	dsn := fmt.Sprintf("file:%s?%s", trimmed, q.Encode())
 	db, err := sql.Open("sqlite", dsn)
 	if err != nil {
 		return nil, fmt.Errorf("open catalog: %w", err)
 	}
-	// modernc 的连接是串行的;限制为单连接避免 WAL 写锁竞争带来的 SQLITE_BUSY。
-	db.SetMaxOpenConns(1)
+	// WAL 允许多读 + 单写并行:modernc 的每个 sql.DB 连接是独立的 SQLite 句柄
+	// (各自 sqlite3_open_v2),并不存在驱动级全局串行;单连接会让一次慢查询
+	// 阻塞全部公开读。放宽到 CPU 数(至少 4),写竞争由 busy_timeout + 立即
+	// 事务兜底。
+	maxOpen := runtime.NumCPU()
+	if maxOpen < 4 {
+		maxOpen = 4
+	}
+	db.SetMaxOpenConns(maxOpen)
+	db.SetMaxIdleConns(4)
 	c := &Catalog{db: db}
 	if err := c.ensureSchema(); err != nil {
 		_ = db.Close()
@@ -133,6 +146,11 @@ CREATE INDEX IF NOT EXISTS idx_members_provider_status ON category_members(provi
 -- native_id;30 万审核行 + 200 集的本地基准从 3.5s 降到 1ms(见第二轮审计 #5)。
 -- 存量库在下次打开时自动补建。
 CREATE INDEX IF NOT EXISTS idx_members_provider_native ON category_members(provider, native_id, status);
+-- DISTINCT provider / DISTINCT category_id(provider=?) 两条查询都以 status 为等值
+-- 前提、以 DISTINCT 列排序输出:按 (status, provider, category_id, native_id) 建
+-- 覆盖索引后,等值定位 + 有序扫描即可跳过重复值,且 native_id 在索引内就能
+-- 完成分P过滤判定,不再回表。存量库在下次打开时自动补建。
+CREATE INDEX IF NOT EXISTS idx_members_status_provider_cat_native ON category_members(status, provider, category_id, native_id);
 -- 合集(如 B 站 ugc_season):由外部采集工具经 /internal/catalog/collections 写入,
 -- 只存分组关系,不引入新内容;公开队列只返回其中已审核(approved)的视频。
 CREATE TABLE IF NOT EXISTS collections (
@@ -267,10 +285,10 @@ func pageGlobCond(providerCol, nativeCol string) string {
 // 以首次出现的标题/描述等元数据为准,时长累加,只创建一条 category_member。这避免了
 // 分 P 被拆成多条独立候选的脏数据,也确保公共 API 的 _pN 过滤层不会意外吞掉整部视频。
 //
-// 写入按 importBatchSize 条分批提交:catalog 用单 SQLite 连接(SetMaxOpenConns(1)),
-// 大事务持有唯一连接期间全部公开读(目录浏览/搜索)都要排队,导入千条会卡住全站
-// 数秒到数十秒。校验全部前置——任何一条非法直接报错、一条不写;批间 DB 失败时已
-// 提交批次保留,写路径全幂等(upsert + ON CONFLICT DO NOTHING),重导即可补齐。
+// 写入按 importBatchSize 条分批提交:大事务长时间持有 WAL 写锁,并让读连接的
+// 快照越来越旧,导入千条会拖慢全站;小批提交把每次持锁时间压到毫秒级。校验全部
+// 前置——任何一条非法直接报错、一条不写;批间 DB 失败时已提交批次保留,写路径全
+// 幂等(upsert + ON CONFLICT DO NOTHING),重导即可补齐。
 // 返回:videos(元数据写入数)、imported(新增成员数)、approved(其中直接收录数)、skipped(已存在跳过数);
 // 出错时计数为出错前已提交批次的实际值。
 func (c *Catalog) ImportPending(items []CatalogImportItem, reviewer string) (videos int, imported int, approved int, skipped int, err error) {
@@ -379,12 +397,9 @@ func (c *Catalog) importBatch(batch []CatalogImportItem, reviewer string, offset
 			_ = tx.Rollback()
 		}
 	}()
-	for i, item := range batch {
-		creators, marshalErr := json.Marshal(item.Video.Creators)
-		if marshalErr != nil {
-			return 0, 0, 0, 0, marshalErr
-		}
-		if _, err = tx.Exec(`
+	// 两条写入语句在整批内复用:每条 Exec 不再各自解析/规划 SQL,200 条一批
+	// 的导入少掉 400 次 prepare。
+	upsertVideoStmt, err := tx.Prepare(`
 INSERT INTO videos (provider, native_id, title, description, creators, duration_sec, year, thumbnail_url, source_url, fetched_at)
 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 ON CONFLICT(provider, native_id) DO UPDATE SET
@@ -395,7 +410,25 @@ ON CONFLICT(provider, native_id) DO UPDATE SET
   year=excluded.year,
   thumbnail_url=excluded.thumbnail_url,
   source_url=excluded.source_url,
-  fetched_at=excluded.fetched_at`,
+  fetched_at=excluded.fetched_at`)
+	if err != nil {
+		return 0, 0, 0, 0, fmt.Errorf("prepare import video: %w", err)
+	}
+	defer upsertVideoStmt.Close()
+	insertMemberStmt, err := tx.Prepare(`
+INSERT INTO category_members (category_id, provider, native_id, status, score, pinned, rank, reviewer, reviewed_at, reason)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+ON CONFLICT(category_id, provider, native_id) DO NOTHING`)
+	if err != nil {
+		return 0, 0, 0, 0, fmt.Errorf("prepare import member: %w", err)
+	}
+	defer insertMemberStmt.Close()
+	for i, item := range batch {
+		creators, marshalErr := json.Marshal(item.Video.Creators)
+		if marshalErr != nil {
+			return 0, 0, 0, 0, marshalErr
+		}
+		if _, err = upsertVideoStmt.Exec(
 			item.Video.Provider, item.Video.NativeID, item.Video.Title, item.Video.Description, string(creators),
 			item.Video.DurationSec, strings.TrimSpace(item.Video.Year), strings.TrimSpace(item.Video.ThumbnailURL),
 			strings.TrimSpace(item.Video.SourceURL), time.Now().UTC().Format(time.RFC3339),
@@ -420,10 +453,7 @@ ON CONFLICT(provider, native_id) DO UPDATE SET
 		}
 		// reason 透传候选备注/AI 分析理由(可空),写入 category_members.reason 供审校参考。
 		reasonVal := strings.TrimSpace(item.Reason)
-		res, execErr := tx.Exec(`
-INSERT INTO category_members (category_id, provider, native_id, status, score, pinned, rank, reviewer, reviewed_at, reason)
-VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-ON CONFLICT(category_id, provider, native_id) DO NOTHING`,
+		res, execErr := insertMemberStmt.Exec(
 			item.CategoryID, item.Video.Provider, item.Video.NativeID, item.Status, item.Score, pinnedVal, rankVal, reviewerVal, reviewedAt, reasonVal,
 		)
 		if execErr != nil {

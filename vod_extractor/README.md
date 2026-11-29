@@ -11,7 +11,7 @@ Current YouTube playback extraction additionally requires (verified 2026-11-01):
 - **`bgutil-ytdlp-pot-provider` plugin + a reachable provider** (compose runs `bgutil_pot`);
 - **≥768M memory** (256M gets OOM-killed while Deno solves challenges).
 
-Missing any of them yields "no formats" / "The page needs to be reloaded", not a bot-check. Cookies are mounted read-only; the service copies them to a writable temp file per extraction because yt-dlp writes cookies back on exit.
+Missing any of them yields "no formats" / "The page needs to be reloaded", not a bot-check. Cookies are mounted read-only; the service copies them to a writable temp file per **extraction** because yt-dlp writes cookies back on exit (`/search` runs without `--cookies` at all, see API below).
 
 ## API
 
@@ -22,12 +22,15 @@ Missing any of them yields "no formats" / "The page needs to be reloaded", not a
   extraction). Shares the Data-API-free public frontend path with regular viewers, so
   there is no quota; costs a few seconds per call. Unlike /extract, it does **not**
   require cookies: the flat search-results page is not subject to the bot check
-  (verified in production 2026-10-12 — search succeeded with no cookies present).
-  Response is the raw yt-dlp playlist JSON (`entries[]`).
+  (verified in production 2026-10-12 — search succeeded with no cookies present),
+  so the service never passes `--cookies` for search and a broken cookies file cannot
+  take search down. Response is the raw yt-dlp playlist JSON (`entries[]`).
 
 ## Runtime limits
 
-- `VOD_EXTRACTOR_TIMEOUT_MS` caps each `/extract` yt-dlp run (default 30000; production compose sets 60000 for Deno signature solving).
+Numeric limit variables (`*_TIMEOUT_MS`, `*_MAX_OUTPUT_BYTES`, `*_MAX_CONCURRENT`, `*_MAX_CONNECTIONS`) fall back to their defaults when unset **or empty**: compose `${VAR:-}` injection can produce an empty string, and `int("")` at import time would crash-loop the container.
+
+- `VOD_EXTRACTOR_TIMEOUT_MS` caps each `/extract` yt-dlp run (default 60000, same as the image ENV; the budget covers Deno signature solving).
 - `VOD_EXTRACTOR_SEARCH_TIMEOUT_MS` caps each `/search` yt-dlp run (default 20000). Search never runs the Deno/PO-Token path, so giving it the same long budget as extraction only keeps a concurrency slot occupied after the caller has already given up.
 - `VOD_EXTRACTOR_MAX_OUTPUT_BYTES` caps stdout retained from yt-dlp (default 8 MiB, aligned with media_server's extractor-response read limit; the extractor fails first instead of media_server receiving a truncated JSON).
 - `VOD_EXTRACTOR_MAX_CONCURRENT` caps concurrent yt-dlp processes (default 2).

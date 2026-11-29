@@ -13,6 +13,16 @@ import (
 	"time"
 )
 
+// internalExportTail 是导出响应里 items 之后的字段;items 逐条流式写出,尾部字段
+// 单独序列化后与之拼成同一个 JSON 对象。
+type internalExportTail struct {
+	Count       int                `json:"count"`
+	Category    string             `json:"category"`
+	Status      string             `json:"status"`
+	Collections []CollectionExport `json:"collections"`
+	ExportedAt  string             `json:"exportedAt"`
+}
+
 // 内部管理接口(/internal/*):仅供内网可信调用方(部署侧管理工具/admin)管理分类维护数据库
 // (catalog 审校 approve/reject/置顶/排序)、触发候选采集(seed)。
 //
@@ -402,33 +412,61 @@ func (s *mediaServer) handleInternalExport(w http.ResponseWriter, r *http.Reques
 			return
 		}
 	}
-	// limit=0 表示不限:一次性导出全部成员。
-	members, err := s.catalogHandle().ListMembers(category, status, 0, 0)
-	if err != nil {
-		s.writeError(w, fmt.Errorf("export members: %w", err))
-		return
-	}
-	items := make([]internalReviewItem, 0, len(members))
-	for _, it := range members {
-		items = append(items, toInternalReviewItem(it))
-	}
 	scope := category
 	if scope == "" {
 		scope = "all"
 	}
 	// 合集是派生分组元数据,不按 category/status 过滤:备份时一并带走,
 	// 恢复后可用 /internal/catalog/collections 原样回放(或重新跑同步脚本)。
+	// 所有校验与可能失败的查询都在写出第一个字节之前完成,错误仍能以统一
+	// JSON 包络返回。
 	collections, err := s.catalogHandle().Collections("")
 	if err != nil {
 		s.writeError(w, fmt.Errorf("export collections: %w", err))
 		return
 	}
-	s.writeJSON(w, http.StatusOK, map[string]any{
-		"items":       items,
-		"count":       len(items),
-		"category":    scope,
-		"status":      status,
-		"collections": collections,
-		"exportedAt":  time.Now().UTC().Format(time.RFC3339),
+	// 成员逐条流式写出:旧实现 ListMembers 全量切片 → 转换切片 → json.Marshal
+	// 整体缓冲,内存里同时存在三份副本,64M 容器导出数万条即 OOM。该路径由
+	// ServeHTTP 直接分发,不经 apiTimeoutHandler 的整体缓冲。
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(http.StatusOK)
+	encoder := json.NewEncoder(w)
+	if _, err := io.WriteString(w, `{"items":[`); err != nil {
+		return
+	}
+	count := 0
+	err = s.catalogHandle().EachMember(category, status, func(it PendingReviewItem) error {
+		if count > 0 {
+			if _, err := io.WriteString(w, ","); err != nil {
+				return err
+			}
+		}
+		if err := encoder.Encode(toInternalReviewItem(it)); err != nil {
+			return err
+		}
+		count++
+		return nil
 	})
+	if err != nil {
+		// 响应头已发出,无法再改状态码;客户端(含备份脚本)会因 JSON 不完整
+		// 而失败,而不是拿到一份看似完整的半截备份。
+		log.Printf("export members: %v (aborted after %d items)", err, count)
+		return
+	}
+	tail, err := json.Marshal(internalExportTail{
+		Count:       count,
+		Category:    scope,
+		Status:      status,
+		Collections: collections,
+		ExportedAt:  time.Now().UTC().Format(time.RFC3339),
+	})
+	if err != nil {
+		log.Printf("export members: marshal tail: %v", err)
+		return
+	}
+	// 去掉 tail 自带的前导 '{',用 "]," 收掉 items 数组后与尾部字段拼成同一对象。
+	if _, err := w.Write(append([]byte("],"), tail[1:]...)); err != nil {
+		log.Printf("export members: write tail: %v", err)
+	}
 }

@@ -25,6 +25,8 @@ import (
 // **缓存一致性**:改写只发生在响应 App 的最后一刻(resolve 内存/磁盘缓存
 // 里存的仍是原始直链),磁盘缓存跨重启后仍可用;重启后旧 token 失效,
 // App 重新 resolve 即拿到新 token(客户端本来也要在直链过期后重新解析)。
+// 同一直链重复 resolve 命中同一 token(按 upstream 去重),不会把正在播放的
+// 条目挤出容量;lookup 命中会提到 LRU 头部,真正按最近使用淘汰。
 //
 // **超时与流式**:该路径绕过 apiTimeoutHandler(75s 会砍断长视频),
 // 与 /api/app/download 同一豁免机制;上游按请求 ctx 流式转发,客户端
@@ -42,6 +44,9 @@ const (
 	youtubeStreamMaxEntries = 512
 	// 连接与首响应头的超时:字节流转发不受它约束(否则长视频会被砍断)。
 	youtubeStreamDialTimeout = 30 * time.Second
+	// 空闲连接回收:拉流是长连接,但不能让空闲连接无限期占用 fd。
+	youtubeStreamIdleConnTimeout = 90 * time.Second
+	youtubeStreamMaxIdleConns    = 16
 )
 
 // streamEntry 是一条 token → googlevideo 直链映射。
@@ -55,9 +60,10 @@ type streamEntry struct {
 type youtubeStreamProxy struct {
 	client *http.Client
 
-	mu      sync.Mutex
-	entries map[string]streamEntry
-	order   []string // 按最近使用排序,尾部最旧
+	mu         sync.Mutex
+	entries    map[string]streamEntry
+	order      []string          // LRU 顺序,头部最近使用、尾部最久未用
+	byUpstream map[string]string // upstream URL → token,同一直链重复 resolve 复用同一 token
 }
 
 func newYouTubeStreamProxy() *youtubeStreamProxy {
@@ -68,17 +74,36 @@ func newYouTubeStreamProxy() *youtubeStreamProxy {
 				// 首响应头超时:连接建立但上游不吐头的兜底。
 				ResponseHeaderTimeout: youtubeStreamDialTimeout,
 				TLSHandshakeTimeout:   youtubeStreamDialTimeout,
+				IdleConnTimeout:       youtubeStreamIdleConnTimeout,
+				MaxIdleConns:          youtubeStreamMaxIdleConns,
 				MaxIdleConnsPerHost:   4,
 			},
 		},
-		entries: make(map[string]streamEntry),
+		entries:    make(map[string]streamEntry),
+		byUpstream: make(map[string]string),
 	}
 }
 
 // register 登记一条直链并返回代理 token(upstream 为空时返回空串)。
+// 同一 upstream 再次登记时复用既有 token 并续期(不新增条目),避免每次 resolve
+// 缓存命中都为一组相同选项生成新 token、把正在播放的条目挤出容量。
 func (p *youtubeStreamProxy) register(upstream string) string {
 	if upstream == "" {
 		return ""
+	}
+	now := time.Now()
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if token, ok := p.byUpstream[upstream]; ok {
+		if e, ok := p.entries[token]; ok && now.Before(e.expiresAt) {
+			e.expiresAt = now.Add(youtubeStreamTokenTTL)
+			p.entries[token] = e
+			p.touchLocked(token)
+			return token
+		}
+		// 反查表里的 token 已过期/被淘汰:当作未登记,下面重新生成。
+		p.removeLocked(token)
+		delete(p.byUpstream, upstream)
 	}
 	raw := make([]byte, 16)
 	if _, err := rand.Read(raw); err != nil {
@@ -86,35 +111,59 @@ func (p *youtubeStreamProxy) register(upstream string) string {
 		return ""
 	}
 	token := hex.EncodeToString(raw)
-	now := time.Now()
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	// 顺手清过期。
-	kept := p.order[:0]
-	for _, id := range p.order {
-		if e, ok := p.entries[id]; ok && now.Before(e.expiresAt) {
-			kept = append(kept, id)
-		} else {
-			delete(p.entries, id)
-		}
-	}
-	p.order = kept
-	// 容量淘汰:最旧优先。
-	for len(p.order) >= youtubeStreamMaxEntries {
-		oldest := p.order[len(p.order)-1]
-		p.order = p.order[:len(p.order)-1]
-		delete(p.entries, oldest)
-	}
+	p.evictLocked(now)
 	p.entries[token] = streamEntry{
 		upstream:  upstream,
 		expiresAt: now.Add(youtubeStreamTokenTTL),
 		addedAt:   now,
 	}
+	p.byUpstream[upstream] = token
 	p.order = append([]string{token}, p.order...)
 	return token
 }
 
-// lookup 返回 token 对应的直链;不存在/已过期返回空串。
+// evictLocked 清掉过期项,并在容量满时淘汰最久未用的条目(调用方持锁)。
+func (p *youtubeStreamProxy) evictLocked(now time.Time) {
+	kept := p.order[:0]
+	for _, id := range p.order {
+		if e, ok := p.entries[id]; ok && now.Before(e.expiresAt) {
+			kept = append(kept, id)
+		} else {
+			p.removeLocked(id)
+		}
+	}
+	p.order = kept
+	for len(p.order) >= youtubeStreamMaxEntries {
+		oldest := p.order[len(p.order)-1]
+		p.order = p.order[:len(p.order)-1]
+		p.removeLocked(oldest)
+	}
+}
+
+// removeLocked 删除单个 token 及其 upstream 反查(调用方持锁)。反查表只在
+// 仍指向该 token 时才删,避免误删同一 upstream 已换发的新 token。
+func (p *youtubeStreamProxy) removeLocked(token string) {
+	if e, ok := p.entries[token]; ok {
+		if cur, ok := p.byUpstream[e.upstream]; ok && cur == token {
+			delete(p.byUpstream, e.upstream)
+		}
+	}
+	delete(p.entries, token)
+}
+
+// touchLocked 把 token 移到 LRU 头部(调用方持锁)。
+func (p *youtubeStreamProxy) touchLocked(token string) {
+	for i, id := range p.order {
+		if id == token {
+			copy(p.order[1:i+1], p.order[:i])
+			p.order[0] = token
+			return
+		}
+	}
+}
+
+// lookup 返回 token 对应的直链;不存在/已过期返回空串。命中即视为一次使用,
+// 把 token 提到 LRU 头部:正在播放的视频不会被后续 resolve 淘汰。
 func (p *youtubeStreamProxy) lookup(token string) string {
 	if token == "" {
 		return ""
@@ -126,15 +175,16 @@ func (p *youtubeStreamProxy) lookup(token string) string {
 		return ""
 	}
 	if time.Now().After(entry.expiresAt) {
-		delete(p.entries, token)
 		for i, id := range p.order {
 			if id == token {
 				p.order = append(p.order[:i:i], p.order[i+1:]...)
 				break
 			}
 		}
+		p.removeLocked(token)
 		return ""
 	}
+	p.touchLocked(token)
 	return entry.upstream
 }
 
@@ -143,13 +193,12 @@ func (p *youtubeStreamProxy) lookup(token string) string {
 func (p *youtubeStreamProxy) serve(w http.ResponseWriter, r *http.Request, token string) {
 	upstream := p.lookup(token)
 	if upstream == "" {
-		w.Header().Set("Cache-Control", "no-store")
-		writeJSONStatus(w, http.StatusNotFound, map[string]string{"error": "stream unavailable or expired"})
+		writeErrorEnvelope(w, &apiError{Status: http.StatusNotFound, Code: "STREAM_UNAVAILABLE", Message: "播放流不存在或已过期。"})
 		return
 	}
 	req, err := http.NewRequestWithContext(r.Context(), http.MethodGet, upstream, nil)
 	if err != nil {
-		writeJSONStatus(w, http.StatusInternalServerError, map[string]string{"error": "bad upstream url"})
+		writeErrorEnvelope(w, &apiError{Status: http.StatusInternalServerError, Code: "INTERNAL_ERROR", Message: "服务端内部错误。"})
 		return
 	}
 	// Range 是播放器拖动/续播的关键,原样透传。
@@ -164,7 +213,7 @@ func (p *youtubeStreamProxy) serve(w http.ResponseWriter, r *http.Request, token
 		if r.Context().Err() != nil {
 			return
 		}
-		writeJSONStatus(w, http.StatusBadGateway, map[string]string{"error": "upstream fetch failed"})
+		writeErrorEnvelope(w, &apiError{Status: http.StatusBadGateway, Code: "UPSTREAM_ERROR", Message: "上游拉流失败。"})
 		return
 	}
 	defer resp.Body.Close()
@@ -245,8 +294,7 @@ func (s *mediaServer) rewriteForProxy(result PlaybackResultResponse) PlaybackRes
 // (由 ServeHTTP 直接分发以绕过 apiTimeoutHandler,见 main.go)。
 func (s *mediaServer) handleYouTubeStream(w http.ResponseWriter, r *http.Request, token string) {
 	if s.youtubeStream == nil {
-		w.Header().Set("Cache-Control", "no-store")
-		writeJSONStatus(w, http.StatusServiceUnavailable, map[string]string{"error": "stream proxy disabled"})
+		writeErrorEnvelope(w, &apiError{Status: http.StatusServiceUnavailable, Code: "NOT_CONFIGURED", Message: "服务端未启用播放流中转。"})
 		return
 	}
 	s.youtubeStream.serve(w, r, token)
