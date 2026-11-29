@@ -758,10 +758,11 @@ internal fun MainActivity.searchPanel(
                 frameMatch(),
             )
             state.items.isEmpty() -> {
-                val emptyAction = "重新搜索" to {
+                val emptyAction: Pair<String, () -> Unit> = "重新搜索" to {
                     homeFocusArea = HomeFocusArea.Search
                     requestHomeFocus(HomeFocusTarget.Search)
                     input.requestFocus()
+                    Unit
                 }
                 body.addView(
                     emptyState("没有找到相关内容", detail = "换个关键词试试", action = emptyAction),

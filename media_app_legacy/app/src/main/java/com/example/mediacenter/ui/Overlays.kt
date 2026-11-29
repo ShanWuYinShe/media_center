@@ -21,6 +21,7 @@ import com.example.mediacenter.ui.theme.Colors
 import com.example.mediacenter.ui.theme.HomeContinueTabId
 import com.example.mediacenter.ui.theme.HomeFocusArea
 import com.example.mediacenter.ui.theme.HomeFocusNoCategoryKey
+import com.example.mediacenter.ui.home.cancelPendingCategorySelect
 import com.example.mediacenter.ui.theme.HomeFocusTarget
 import com.example.mediacenter.ui.views.WarningGlyphView
 
@@ -222,7 +223,7 @@ internal fun MainActivity.homeDefaultCategoryTarget(state: MediaUiState): HomeFo
         ?.takeIf { id -> state.categories.any { it.id == id } }
         ?: rememberedCategoryId?.takeIf { id -> state.categories.any { it.id == id } }
         ?: state.categories.firstOrNull()?.id
-    return categoryId?.let(HomeFocusTarget.Category)
+    return categoryId?.let { HomeFocusTarget.Category(it) }
         ?: if (state.categories.isEmpty()) HomeFocusTarget.Category(HomeFocusNoCategoryKey) else null
 }
 
