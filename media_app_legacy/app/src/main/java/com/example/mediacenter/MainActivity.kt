@@ -1,11 +1,15 @@
 package com.example.mediacenter
 
+import android.content.BroadcastReceiver
 import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
 import android.net.ConnectivityManager
 import android.net.Network
 import android.os.Build
 import android.os.Bundle
 import android.os.Parcelable
+import android.os.SystemClock
 import android.view.View
 import android.widget.FrameLayout
 import android.widget.TextView
@@ -43,7 +47,7 @@ import com.example.mediacenter.ui.home.VideoGridAdapter
 import com.example.mediacenter.ui.home.videoGrid
 import com.example.mediacenter.ui.home.prefetchVisibleHomeDetails
 import com.example.mediacenter.ui.home.renderHome
-import com.example.mediacenter.ui.exitSearchMode
+import com.example.mediacenter.ui.closeSearchPanel
 import com.example.mediacenter.ui.homeDefaultCategoryTarget
 import com.example.mediacenter.ui.updatePlayerErrorOverlay
 import com.example.mediacenter.ui.updatePlayerRetryOverlay
@@ -57,15 +61,21 @@ import com.example.mediacenter.ui.showUpdateDownloadDialog
 import com.example.mediacenter.ui.UpdateDownloadDialog
 import com.example.mediacenter.ui.handleInstallLaunch
 import com.example.mediacenter.ui.player.releasePlayer
-import com.example.mediacenter.ui.player.resetPlayerOrientationToDefault
 import com.example.mediacenter.ui.home.resetHomeDetailsPrefetch
 import com.example.mediacenter.ui.components.gridColumns
+import com.example.mediacenter.ui.closeSettings
+import com.example.mediacenter.ui.settings.renderSettings
 
 class MainActivity : ComponentActivity() {
+    // MediaApi 实例按需构建并全 Activity 复用:MediaApi 本身构造廉价(OkHttp 客户端在
+    // 首个请求所在的 IO 线程才构建并等待 TLS 初始化),这里再包一层 lazy,
+    // 保证 ViewModel/AppUpdateManager 共用同一实例,且主线程不触发 awaitInit。
+    internal val mediaApi: MediaApi by lazy { MediaApi(BuildConfig.MEDIA_SERVER_URL) }
+
     internal val viewModel: MediaViewModel by viewModels {
         MediaViewModelFactory(
             MediaRepository(
-                api = MediaApi(BuildConfig.MEDIA_SERVER_URL),
+                api = mediaApi,
                 prefs = getSharedPreferences("media_prefs", Context.MODE_PRIVATE),
                 context = applicationContext,
             ),
@@ -77,11 +87,17 @@ class MainActivity : ComponentActivity() {
     internal var renderedState: MediaUiState? = null
     internal var renderedSearchVisible: Boolean = false
     internal var searchVisible: Boolean = false
+    // 独立设置页可见性(与 searchVisible 同一套整屏路由机制):顶栏「设置」进入,BACK 回首页。
+    internal var renderedSettingsVisible: Boolean = false
+    internal var settingsVisible: Boolean = false
     internal var player: ExoPlayer? = null
     internal var currentPlayerUrl: String? = null
     // 网络恢复自动重试:legacy 目标是不稳定的旧 TV 盒子,断网→恢复后若停在错误页,
     // 用户必须手动重试。注册 NetworkCallback,网络 onAvailable 且当前是错误态时自动 retry。
     internal var networkCallback: ConnectivityManager.NetworkCallback? = null
+    // API 19~23 没有 registerDefaultNetworkCallback:用 CONNECTIVITY_ACTION 动态广播兜底,
+    // onDestroy 时注销(与 networkCallback 同一套守卫)。
+    internal var connectivityReceiver: BroadcastReceiver? = null
     // 与 currentState.playing?.id 不同：该字段在 renderPlayer 开始时就固定，
     // 不受后续 playNext 等高线状态变化影响，确保 releasePlayer 时存对键。
     internal var currentPlayerOptionId: String? = null
@@ -95,7 +111,6 @@ class MainActivity : ComponentActivity() {
     // 播放页控制层收起回调:按 BACK 先隐藏信息层再退出(TV 规范)。
     // 返回 true 表示成功隐藏并消费按键;false 表示控制层未显示/无此动作。
     internal var hidePlayerControlsAction: (() -> Boolean)? = null
-    internal var orientationIndicator: TextView? = null
     internal var homeFocusArea: HomeFocusArea = HomeFocusArea.Category
     internal var rememberedCategoryId: String? = null
     internal val rememberedVideoFocusByCategory = mutableMapOf<String, String>()
@@ -125,11 +140,15 @@ class MainActivity : ComponentActivity() {
     internal var pendingPlaybackSeekPosition: Long = -1L
     internal lateinit var appUpdateManager: AppUpdateManager
     internal var pendingUpdateApk: File? = null
+    // 安装权限页是否已自动拉起过(一次性):避免从系统设置返回时循环跳转。
+    internal var installPermissionRequested: Boolean = false
     // 更新已下载完但用户正在播放/看详情:先记下,回到首页再弹安装提示。
     // 旧实现不分页面直接弹框,会盖在播放画面上并抢走遥控器焦点。
     internal var pendingUpdatePrompt: UpdateDownloadResult.Ready? = null
     // 更新检查/下载是否已启动(首页就绪后只启动一次)。
     private var updateCheckStarted = false
+    // 启动兜底的延迟检查(12s):Activity 销毁时移除,避免销毁后仍触发检查/弹窗。
+    private var updateCheckRunnable: Runnable? = null
     // 检查/下载是否正在进行:自动检查与手动检查(系统诊断弹窗)可能交叉触发,
     // 并发会重复下载同一 APK 并叠出多个结果弹窗,必须互斥。
     private var updateCheckInProgress = false
@@ -157,7 +176,7 @@ class MainActivity : ComponentActivity() {
         setContentView(root)
         appUpdateManager = AppUpdateManager(
             this,
-            MediaApi(BuildConfig.MEDIA_SERVER_URL),
+            mediaApi,
             onPendingConfirm = { confirm ->
                 // 确认框/兼容安装 Intent 必须由前台 Activity 启动(BAL 限制);
                 // 本 Activity 正在前台。启动失败也要给用户可操作反馈,不能静默。
@@ -181,6 +200,12 @@ class MainActivity : ComponentActivity() {
                 override fun handleOnBackPressed() {
                     when {
                         currentState.playing != null -> {
+                            // 切档失败遮罩盖在仍在播放的画面上:BACK 先收起遮罩(保留播放),
+                            // 再按才走「隐藏控制层 → 退出」的既有契约。
+                            if (currentState.error != null && playerErrorOverlay != null) {
+                                viewModel.dismissPlaybackError()
+                                return
+                            }
                             val errorShowing = playerErrorOverlay?.visibility == View.VISIBLE ||
                                 playerRetryOverlay?.visibility == View.VISIBLE
                             val decision = TvNavigationPolicy.evaluatePlayerBack(
@@ -204,14 +229,14 @@ class MainActivity : ComponentActivity() {
                             pendingHomeFocus = null
                             viewModel.back()
                         }
-                        searchVisible -> {
-                            searchVisible = false
-                            pendingHomeFocus = homeDefaultCategoryTarget(currentState)
-                            invalidateUi()
-                        }
-                        currentState.query.isNotBlank() -> exitSearchMode()
+                        // 设置页:BACK 回首页并把焦点交回顶栏「设置」按钮(不重建丢焦)。
+                        settingsVisible -> closeSettings()
+                        // 搜索面板(含已出结果的搜索)统一走 closeSearchPanel:
+                        // 有关键词时由 ViewModel 恢复分类内容并把焦点交回分类 chip。
+                        searchVisible -> closeSearchPanel()
                         else -> {
-                            val now = System.currentTimeMillis()
+                            // 「再按一次退出」的双击时序只比较时间差,用 elapsedRealtime 不受系统改时间影响。
+                            val now = SystemClock.elapsedRealtime()
                             // 焦点还在内容卡/空态按钮/顶栏时先回当前分类标签;
                             // 已在分类栏才进入"再按一次退出"的双击时序。
                             val hasContentOrTopBarFocus = homeFocusArea == HomeFocusArea.Video ||
@@ -259,7 +284,9 @@ class MainActivity : ComponentActivity() {
         // 更新检查延后到首页内容就绪(见 maybeStartUpdateCheck):启动瞬间下载
         // ~5.8MB APK 会与首屏/缩略图争带宽。这里 12s 兜底,保证首页加载失败/
         // 分类为空时也会检查一次。
-        root.postDelayed({ maybeStartUpdateCheck(force = true) }, 12_000)
+        updateCheckRunnable = Runnable { maybeStartUpdateCheck(force = true) }.also { runnable ->
+            root.postDelayed(runnable, 12_000)
+        }
         registerNetworkRestore()
     }
 
@@ -268,12 +295,15 @@ class MainActivity : ComponentActivity() {
      * 自动触发 retry。legacy 目标是网络不稳定的旧 TV 盒子,这是最高价值体验缺口
      * (断网恢复后无需用户手动重试)。
      *
-     * 仅在 Build.VERSION.SDK_INT >= N (API 24) 使用 registerDefaultNetworkCallback;
-     * 更老设备降级为不自动重试(不影响功能)。
+     * API 24+ 使用 registerDefaultNetworkCallback;API 19~23 降级为 CONNECTIVITY_ACTION
+     * 动态广播(带 ACTION_NETWORK_INFORMATION_STATE 变化),同样只在错误态时触发重试。
      */
     private fun registerNetworkRestore() {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.N) return
         val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.N) {
+            registerLegacyConnectivityReceiver(cm)
+            return
+        }
         val cb = object : ConnectivityManager.NetworkCallback() {
             override fun onAvailable(network: Network) {
                 runOnUiThread {
@@ -293,15 +323,42 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    /** API 19~23:CONNECTIVITY_ACTION 广播仅在"有可用网络且当前是首页错误态"时重试。 */
+    @Suppress("DEPRECATION")
+    private fun registerLegacyConnectivityReceiver(cm: ConnectivityManager) {
+        val receiver = object : BroadcastReceiver() {
+            override fun onReceive(context: Context, intent: Intent) {
+                if (intent.action != ConnectivityManager.CONNECTIVITY_ACTION) return
+                val info = runCatching {
+                    @Suppress("DEPRECATION")
+                    cm.activeNetworkInfo
+                }.getOrNull()
+                if (info == null || !info.isConnected) return
+                runOnUiThread {
+                    val s = currentState
+                    if (s.error != null && s.items.isEmpty() && !s.loading) {
+                        AppLog.i("Net", "network restored (broadcast), auto-retry on error state")
+                        viewModel.retry()
+                    }
+                }
+            }
+        }
+        val filter = IntentFilter(ConnectivityManager.CONNECTIVITY_ACTION)
+        try {
+            registerReceiver(receiver, filter)
+            connectivityReceiver = receiver
+        } catch (e: Exception) {
+            AppLog.w("Net", "register CONNECTIVITY_ACTION receiver failed: ${e.message}", e)
+        }
+    }
+
     override fun onResume() {
         super.onResume()
         // 从系统设置/通知侧栏返回时窗口焦点被系统拿走，播放页的 screen
         // 不会重建；这里重新拿回焦点，否则遥控器整个播放页无响应。
         if (currentState.playing != null) playerScreen?.requestFocus()
-        val apk = pendingUpdateApk ?: return
-        lifecycleScope.launch {
-            handleInstallLaunch(appUpdateManager.launchInstaller(apk), apk)
-        }
+        // 不再在 onResume 自动重新 launch 安装器:旧实现每次从权限设置/安装器返回都再拉一次,
+        // 权限未开启时会无限跳系统设置。现在只在用户主动点「立即安装」时走 handleInstallLaunch。
     }
 
     override fun onStop() {
@@ -325,9 +382,18 @@ class MainActivity : ComponentActivity() {
                 networkCallback = null
             }
         }
+        // API 19~23 的 CONNECTIVITY_ACTION 广播接收器:随 Activity 销毁注销,避免泄漏。
+        connectivityReceiver?.let { receiver ->
+            runCatching { unregisterReceiver(receiver) }
+            connectivityReceiver = null
+        }
         // 下载进度弹窗挂在 Activity 窗口上:随 Activity 销毁关闭,避免 WindowLeaked。
         updateDownloadDialog?.dismiss()
         updateDownloadDialog = null
+        updateCheckRunnable?.let { root.removeCallbacks(it) }
+        updateCheckRunnable = null
+        // 注销安装结果广播 + 移除超时兜底,避免 receiver 泄漏到进程结束(幂等)。
+        appUpdateManager.release()
         releasePlayer()
         super.onDestroy()
     }
@@ -342,7 +408,11 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun render(state: MediaUiState) {
-        if (renderedState == state && renderedSearchVisible == searchVisible) return
+        if (renderedState == state && renderedSearchVisible == searchVisible &&
+            renderedSettingsVisible == settingsVisible
+        ) {
+            return
+        }
         val previousState = renderedState
         if (previousState != null && updateHomeInPlaceIfPossible(previousState, state)) {
             renderedState = state
@@ -351,6 +421,7 @@ class MainActivity : ComponentActivity() {
         }
         renderedState = state
         renderedSearchVisible = searchVisible
+        renderedSettingsVisible = settingsVisible
 
         if (state.playing == null) {
             // 离开播放页:清掉换源保进度缓存,避免下次进播放页误用旧位置。
@@ -369,7 +440,21 @@ class MainActivity : ComponentActivity() {
                     else -> null
                 }
                 updatePlayerRetryOverlay(loadingHint != null, loadingHint ?: "正在重试…")
-                updatePlayerErrorOverlay(state.error)
+                // 错误遮罩按场景区分:切档失败显示「切换清晰度失败」且「重试」重切目标 qn
+                // (旧流仍在播,遮罩半透明不盖画面);普通播放失败「重试」清错误重建播放器。
+                val qualitySwitchFailed = state.errorIsQualitySwitch
+                updatePlayerErrorOverlay(
+                    error = state.error,
+                    title = if (qualitySwitchFailed) "切换清晰度失败" else "播放失败",
+                    translucent = qualitySwitchFailed,
+                    onRetry = {
+                        if (qualitySwitchFailed) {
+                            viewModel.selectPlaybackQuality(state.failedQualityQn)
+                        } else {
+                            viewModel.dismissPlaybackError()
+                        }
+                    },
+                )
             }
             state.selected != null -> {
                 // 进详情前保存网格滚动位置，返回时 videoGrid 用它恢复
@@ -380,13 +465,15 @@ class MainActivity : ComponentActivity() {
                 clearHomeVideoList()
                 resetHomeDetailsPrefetch()
                 releasePlayer()
-                resetPlayerOrientationToDefault()
                 renderDetails(state)
             }
             else -> {
                 releasePlayer()
-                resetPlayerOrientationToDefault()
-                renderHome(state)
+                if (settingsVisible) {
+                    renderSettings()
+                } else {
+                    renderHome(state)
+                }
                 // 首页内容已就绪:此时才开始检查/下载更新(见 maybeStartUpdateCheck)。
                 maybeStartUpdateCheck()
                 // 播放/详情期间被推迟的更新安装提示:回到首页后再弹,避免在播放画面上
@@ -446,7 +533,7 @@ class MainActivity : ComponentActivity() {
         }
         if (updateCheckStarted && !manual) return
         val state = currentState
-        if (state.playing != null || state.selected != null || searchVisible) return
+        if (state.playing != null || state.selected != null || searchVisible || settingsVisible) return
         // 手动检查是用户明确操作:首页为空/加载失败时也要给结果反馈。
         if (!force && !manual && state.items.isEmpty()) return
         updateCheckStarted = true
@@ -508,7 +595,7 @@ class MainActivity : ComponentActivity() {
      * (连同重试动作),回首页再弹,避免抢播放/详情焦点。
      */
     private fun showUpdateFailure(message: String, retry: () -> Unit) {
-        if (currentState.playing != null || currentState.selected != null || searchVisible) {
+        if (currentState.playing != null || currentState.selected != null || searchVisible || settingsVisible) {
             pendingUpdateFailure = PendingUpdateFailure(message, retry)
         } else {
             showUpdateFailureDialog(message, retry)
@@ -517,7 +604,7 @@ class MainActivity : ComponentActivity() {
 
     /** 无损提示(如手动检查的「已是最新版本」):同样避免在播放/详情里抢焦点。 */
     private fun showUpdateInfo(message: String) {
-        if (currentState.playing != null || currentState.selected != null || searchVisible) {
+        if (currentState.playing != null || currentState.selected != null || searchVisible || settingsVisible) {
             pendingUpdateMessage = message
         } else {
             showUpdateMessage(message)
@@ -529,7 +616,7 @@ class MainActivity : ComponentActivity() {
      * 更新包已下载完,推迟只影响"何时提示",不影响安装流程。
      */
     private fun presentUpdatePrompt(result: UpdateDownloadResult.Ready) {
-        if (currentState.playing != null || currentState.selected != null || searchVisible) {
+        if (currentState.playing != null || currentState.selected != null || searchVisible || settingsVisible) {
             pendingUpdatePrompt = result
             AppLog.i("Update", "install prompt deferred: content screen visible")
             return
@@ -539,7 +626,12 @@ class MainActivity : ComponentActivity() {
 
     private fun updateHomeInPlaceIfPossible(previous: MediaUiState, state: MediaUiState): Boolean {
         val adapter = homeVideoAdapter ?: return false
-        if (renderedSearchVisible != searchVisible || searchVisible) return false
+        // 搜索面板可见性变化必须整屏重建;面板内已出结果时允许原地刷新网格
+        // (分页/静默刷新),避免每次 state 变化都重建面板把焦点从结果卡上甩掉。
+        if (renderedSearchVisible != searchVisible || renderedSettingsVisible != settingsVisible) return false
+        // 设置页不是网格,不做原地更新;搜索面板内已出结果时允许原地刷新(查询不变)。
+        if (settingsVisible) return false
+        if (searchVisible && previous.query != state.query) return false
         if (previous.playing != null || previous.selected != null || state.playing != null || state.selected != null) return false
         if (previous.items.isEmpty() || state.items.isEmpty()) return false
         if (previous.query != state.query ||

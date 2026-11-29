@@ -29,7 +29,10 @@ internal fun MainActivity.centeredLoading(text: String): View {
             setPadding(dp(28), dp(18), dp(28), dp(18))
             background = rounded(Colors.GlassFillStrong, 28, 1, Colors.GlassBorder)
         }
-        card.addView(ProgressBar(this), LinearLayout.LayoutParams(dp(42), dp(42)))
+        card.addView(
+            ProgressBar(this).apply { contentDescription = "正在加载" },
+            LinearLayout.LayoutParams(dp(42), dp(42)),
+        )
         card.addView(label(text, 16f, Colors.TEXT_SECONDARY, bold = true, maxLines = 1), LinearLayout.LayoutParams(wrap(), wrap()).withStartMargin(dp(14)))
         return centeredCard(card)
     }
@@ -41,7 +44,10 @@ internal fun MainActivity.loadingScrim(): View {
             setPadding(dp(28), dp(18), dp(28), dp(18))
             background = rounded(Color.argb(184, 0, 0, 0), 999, 1, Colors.GlassBorder)
         }
-        box.addView(ProgressBar(this), LinearLayout.LayoutParams(dp(28), dp(28)))
+        box.addView(
+            ProgressBar(this).apply { contentDescription = "正在加载" },
+            LinearLayout.LayoutParams(dp(28), dp(28)),
+        )
         box.addView(label("正在加载…", 15f, Colors.TEXT_PRIMARY, bold = true, maxLines = 1), LinearLayout.LayoutParams(wrap(), wrap()).withStartMargin(dp(12)))
         return box
     }
@@ -118,7 +124,9 @@ internal fun MainActivity.errorState(message: String, onRetry: () -> Unit, autoR
                 }
             }
             card.addView(retry, LinearLayout.LayoutParams(wrap(), dp(50)).withTopMargin(dp(24)))
-            retry.post { retry.requestFocus() }
+            // 不在这里主动 requestFocus:首页的初始焦点由 renderHome 的 registerFocusTarget
+            // 统一决定(分类 chip / 占位 chip),否则错误卡片会抢走分类栏焦点,
+            // 遥控器「最左分类连按左键 5 次」的诊断入口随之失效。DOWN 键仍可从分类栏落到本按钮。
         }
         return centeredCard(card)
     }
@@ -175,11 +183,18 @@ internal fun MainActivity.emptyState(
                 tag = "empty_action"
                 setOnKeyListener { _, keyCode, event ->
                     if (event.action == KeyEvent.ACTION_DOWN && keyCode == KeyEvent.KEYCODE_DPAD_UP) {
-                        homeDefaultCategoryTarget(currentState)?.let { target ->
-                            homeFocusArea = HomeFocusArea.Category
-                            requestHomeFocus(target)
+                        if (currentState.query.isNotBlank()) {
+                            // 搜索空态 UP 回面板顶栏「搜索」按钮(与 errorState 分流一致)。
+                            homeFocusArea = HomeFocusArea.Search
+                            requestHomeFocus(HomeFocusTarget.Search)
                             true
-                        } ?: false
+                        } else {
+                            homeDefaultCategoryTarget(currentState)?.let { target ->
+                                homeFocusArea = HomeFocusArea.Category
+                                requestHomeFocus(target)
+                                true
+                            } ?: false
+                        }
                     } else false
                 }
             }

@@ -18,6 +18,9 @@ object Colors {
     const val TEXT_TERTIARY: Int = 0xFF8E8E93.toInt()
     const val TEXT_DANGER: Int = 0xFFFF453A.toInt()
     const val APPLE_BLUE: Int = 0xFF007AFF.toInt()
+    // 选中态(当前分类/选项)的暗蓝实底,与 normal 的 AppleBlueDark 同值;
+    // 只表达"当前选中",不与焦点态(AppleBlue + 近白外框)争抢。
+    const val APPLE_BLUE_DARK: Int = 0xFF0040CC.toInt()
     val AccentGlow: Int = Color.argb(40, 0, 122, 255)
     val GlassFill: Int = Color.argb(20, 255, 255, 255)
     val GlassFillStrong: Int = Color.argb(31, 255, 255, 255)

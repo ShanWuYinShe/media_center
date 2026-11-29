@@ -211,6 +211,23 @@ internal object PreferredIpStore {
         }
     }
 
+    /**
+     * 清除本机测速结果(设置页「清除优选 IP」):清空排序与持久化记录,DNS 退回内置候选池,
+     * 下次启动/手动测速再重新排序。
+     */
+    fun clear() {
+        ranked.set(emptyList())
+        appContext?.let { context ->
+            runCatching {
+                context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
+                    .remove(KEY_RANKED)
+                    .remove(KEY_PROBED_AT)
+                    .apply()
+            }.onFailure { AppLog.w("PrefIp", "clear failed: " + it.message, it) }
+        }
+        AppLog.i("PrefIp", "cleared ranked ips, fallback to builtin pool")
+    }
+
     /** 手动触发测速与优选更新并返回最新状态文本。 */
     suspend fun retest(): String = withContext(Dispatchers.IO) {
         refreshMutex.withLock {

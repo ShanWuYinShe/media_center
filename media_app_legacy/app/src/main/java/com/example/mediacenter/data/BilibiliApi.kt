@@ -48,15 +48,20 @@ private fun friendlyBilibiliHttpMessage(statusCode: Int): String = when (statusC
  * 未配置时降级为免费 1080P。
  */
 class BilibiliApi(
-    private val client: OkHttpClient = AppHttpClient.newBuilder()
-        .connectTimeout(15, TimeUnit.SECONDS)
-        .readTimeout(15, TimeUnit.SECONDS)
-        .build(),
+    // 客户端按需构建:newBuilder() 会等待后台 TLS 初始化,构造本类必须廉价(主线程也会构造),
+    // 首次访问 effectiveClient 发生在 withContext(IO) 的请求路径上。
+    private val client: OkHttpClient? = null,
     private val json: Json = Json {
         ignoreUnknownKeys = true
         explicitNulls = false
     },
 ) {
+    private val effectiveClient: OkHttpClient by lazy {
+        client ?: AppHttpClient.newBuilder()
+            .connectTimeout(15, TimeUnit.SECONDS)
+            .readTimeout(15, TimeUnit.SECONDS)
+            .build()
+    }
     private val keysMutex = Mutex()
     @Volatile private var imgKey: String = ""
     @Volatile private var subKey: String = ""
@@ -318,7 +323,7 @@ class BilibiliApi(
         // 时立即 call.cancel(),避免阻塞式 execute() 继续占用 IO 线程与连接
         // (老盒子 CPU 核数少,未取消的请求会占满 IO 线程拖慢后续解析)。
         val body = suspendCancellableCoroutine<String> { continuation ->
-            val call = client.newCall(request)
+            val call = effectiveClient.newCall(request)
             continuation.invokeOnCancellation { call.cancel() }
             call.enqueue(object : Callback {
                 override fun onFailure(call: Call, e: IOException) {

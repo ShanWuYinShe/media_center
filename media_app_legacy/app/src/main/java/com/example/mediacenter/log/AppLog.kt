@@ -106,6 +106,24 @@ object AppLog {
         return if (error == null) base else "$base\n${redact(Log.getStackTraceString(error))}"
     }
 
+    /** 读取日志尾部若干行(设置页「查看日志」,便于远程诊断崩溃);磁盘 IO,调用方放 IO 线程。 */
+    fun tail(maxLines: Int = 200): String {
+        val target = logFile ?: return ""
+        return runCatching {
+            target.readLines().takeLast(maxLines).joinToString("\n")
+        }.getOrDefault("")
+    }
+
+    /** 清除全部日志文件(设置页「清除日志」);磁盘 IO,调用方放 IO 线程。 */
+    fun clear() {
+        synchronized(fileLock) {
+            runCatching {
+                logFile?.delete()
+                rotatedFile?.delete()
+            }
+        }
+    }
+
     private fun writeLine(line: String) {
         val target = logFile ?: return
         synchronized(fileLock) {

@@ -26,6 +26,11 @@ object ImageMemoryCache {
     fun put(url: String, bitmap: Bitmap) {
         cache.put(url, bitmap)
     }
+
+    /** 系统内存吃紧时(Application.onTrimMemory)整体让出缩略图缓存,下次滚动重新解码。 */
+    fun clear() {
+        cache.evictAll()
+    }
 }
 
 class ThumbnailHttpException(val code: Int) : IOException("Thumbnail HTTP $code") {

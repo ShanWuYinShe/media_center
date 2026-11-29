@@ -135,11 +135,14 @@ private const val VIDEO_VIEW_CACHE_SIZE = 6
             background = rounded(Colors.GlassFill, 24, 1, Colors.GlassBorder)
         }
         if (loadingMore) {
-            row.addView(ProgressBar(this), LinearLayout.LayoutParams(dp(22), dp(22)))
+            row.addView(
+                ProgressBar(this).apply { contentDescription = "正在加载" },
+                LinearLayout.LayoutParams(dp(22), dp(22)),
+            )
             row.addView(label("正在加载更多…", 14f, Colors.TEXT_SECONDARY, bold = true, maxLines = 1), LinearLayout.LayoutParams(wrap(), wrap()).withStartMargin(dp(12)))
         } else {
             row.addView(ChevronDownView(this), LinearLayout.LayoutParams(dp(16), dp(16)))
-            row.addView(label("下滑加载更多", 14f, Colors.TEXT_TERTIARY, maxLines = 1), LinearLayout.LayoutParams(wrap(), wrap()).withStartMargin(dp(8)))
+            row.addView(label("继续浏览自动加载", 14f, Colors.TEXT_TERTIARY, maxLines = 1), LinearLayout.LayoutParams(wrap(), wrap()).withStartMargin(dp(8)))
         }
         return row
     }
@@ -152,7 +155,7 @@ private const val VIDEO_VIEW_CACHE_SIZE = 6
             minimumHeight = dp(48)
             setPadding(dp(24), dp(8), dp(24), dp(8))
             val normalBackground = rounded(Colors.GlassFill, 24, 1, Colors.GlassBorder)
-            val focusedBackground = roundedVisibleStroke(Colors.GlassFillStrong, 24, 1.5f, Colors.APPLE_BLUE)
+            val focusedBackground = roundedVisibleStroke(Colors.GlassFillStrong, 24, 2f, Colors.APPLE_BLUE)
             background = normalBackground
             isFocusable = true
             isClickable = true
@@ -337,7 +340,11 @@ private const val VIDEO_VIEW_CACHE_SIZE = 6
             private val title = activity.label("", 20f, Colors.TEXT_PRIMARY, bold = true, maxLines = 2).apply {
                 gravity = Gravity.BOTTOM or Gravity.START
             }
-            private val meta = activity.label("", 15f, Color.argb(225, 255, 255, 255), maxLines = 1)
+            // 时长徽章:右上角黑底半透明胶囊(与 normal 的 VideoCard 同口径),15sp。
+            private val meta = activity.label("", 15f, Colors.TEXT_PRIMARY, bold = true, maxLines = 1).apply {
+                setPadding(activity.dp(8), activity.dp(3), activity.dp(8), activity.dp(3))
+                background = activity.rounded(Color.argb(170, 0, 0, 0), 6)
+            }
             private val focusIndicator = View(activity).apply {
                 background = activity.rounded(Colors.APPLE_BLUE, 999)
                 alpha = 0f
@@ -386,6 +393,14 @@ private const val VIDEO_VIEW_CACHE_SIZE = 6
                         bottomMargin = activity.dp(0)
                     },
                 )
+                // 时长徽章贴缩略图右上角(meta 为空时 bind 阶段 GONE)。
+                imageWrap.addView(
+                    meta,
+                    FrameLayout.LayoutParams(wrap(), wrap(), Gravity.TOP or Gravity.END).apply {
+                        topMargin = activity.dp(10)
+                        rightMargin = activity.dp(10)
+                    },
+                )
                 progressTrack.addView(progressBar, FrameLayout.LayoutParams(0, match(), Gravity.START))
                 imageWrap.addView(
                     progressTrack,
@@ -404,7 +419,6 @@ private const val VIDEO_VIEW_CACHE_SIZE = 6
                     gravity = Gravity.BOTTOM
                     setPadding(activity.dp(14), activity.dp(10), activity.dp(14), activity.dp(14))
                     addView(title, activity.linearMatch())
-                    addView(meta, activity.linearMatch())
                 }
                 imageWrap.addView(textBlock, FrameLayout.LayoutParams(match(), wrap(), Gravity.BOTTOM))
 
@@ -414,13 +428,13 @@ private const val VIDEO_VIEW_CACHE_SIZE = 6
                         if (focused) Colors.SURFACE_FOCUSED else Colors.PlaceholderBottom,
                         16,
                     )
-                    // 焦点框与全 App 统一为 1.5dp 细描边(10ft 下 2dp+ 显得厚重);
-                    // 常态保留 1dp 玻璃描边;roundedVisibleStroke 保证是真实可见厚度。
+                    // 海报卡焦点描边 3dp(与 normal VideoCard 的 focusedBorder 3dp 同值,卡片比
+                    // 按钮大一圈、3dp 在 10ft 下才可见);常态保留 1dp 玻璃描边。
                     focusRing.background = if (focused) {
                         activity.roundedVisibleStroke(
                             Color.TRANSPARENT,
                             16,
-                            1.5f,
+                            3f,
                             Colors.GLASS_BORDER_FOCUSED,
                         )
                     } else {
@@ -511,13 +525,21 @@ private const val VIDEO_VIEW_CACHE_SIZE = 6
                     when (keyCode) {
                         KeyEvent.KEYCODE_DPAD_UP -> {
                             if (pos >= columns) return@setOnKeyListener false
-                            // 首行上移直接回当前分类标签。
-                            activity.savedGridState = activity.homeVideoRecycler?.layoutManager?.onSaveInstanceState()
-                            activity.homeDefaultCategoryTarget(activity.currentState)?.let { target ->
-                                activity.homeFocusArea = HomeFocusArea.Category
-                                activity.requestHomeFocus(target)
+                            if (activity.currentState.query.isNotBlank()) {
+                                // 搜索结果首卡 UP 回面板顶栏「搜索」按钮:直接 requestFocus 到已存在的
+                                // 视图(tag=home:search),不走 invalidateUi 整屏重建丢焦。
+                                activity.homeFocusArea = HomeFocusArea.Search
+                                activity.requestHomeFocus(HomeFocusTarget.Search)
                                 true
-                            } ?: false
+                            } else {
+                                // 分类浏览首行上移直接回当前分类标签。
+                                activity.savedGridState = activity.homeVideoRecycler?.layoutManager?.onSaveInstanceState()
+                                activity.homeDefaultCategoryTarget(activity.currentState)?.let { target ->
+                                    activity.homeFocusArea = HomeFocusArea.Category
+                                    activity.requestHomeFocus(target)
+                                    true
+                                } ?: false
+                            }
                         }
                         KeyEvent.KEYCODE_DPAD_LEFT -> pos % columns == 0
                         KeyEvent.KEYCODE_DPAD_RIGHT -> {

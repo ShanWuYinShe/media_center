@@ -29,18 +29,22 @@ import kotlin.coroutines.resumeWithException
  */
 class YouTubeApi(
     private val mediaApi: MediaApi,
-    private val client: OkHttpClient = AppHttpClient.newBuilder()
-        .connectTimeout(15, TimeUnit.SECONDS)
-        // 解析代理会等 vod_extractor 跑完 yt-dlp(秒级;服务端 /resolve 端到端
-        // 预算 70s,含 Deno 签名/PO Token 冷启动)。旧值 45s < 服务端 70s,弱网
-        // 排队时客户端先报"网络错误"、服务端仍在解析;留 10s 余量对齐到 80s。
-        .readTimeout(80, TimeUnit.SECONDS)
-        .build(),
+    // 客户端按需构建:newBuilder() 会等待后台 TLS 初始化,构造本类必须廉价(主线程也会构造)。
+    private val client: OkHttpClient? = null,
     private val json: Json = Json {
         ignoreUnknownKeys = true
         explicitNulls = false
     },
 ) {
+    private val effectiveClient: OkHttpClient by lazy {
+        client ?: AppHttpClient.newBuilder()
+            .connectTimeout(15, TimeUnit.SECONDS)
+            // 解析代理会等 vod_extractor 跑完 yt-dlp(秒级;服务端 /resolve 端到端
+            // 预算 70s,含 Deno 签名/PO Token 冷启动)。旧值 45s < 服务端 70s,弱网
+            // 排队时客户端先报"网络错误"、服务端仍在解析;留 10s 余量对齐到 80s。
+            .readTimeout(80, TimeUnit.SECONDS)
+            .build()
+    }
     /** YouTube 实时搜索(当前 provider 必须为 youtube)。 */
     suspend fun search(query: String): SearchResponse {
         val url = buildUrl(listOf("providers", "youtube", "search")) {
@@ -73,7 +77,9 @@ class YouTubeApi(
         val builder = root.newBuilder()
         query(builder)
         return builder.build().toString()
-    }    private suspend inline fun <reified T> execute(url: String, label: String): T =
+    }
+
+    private suspend inline fun <reified T> execute(url: String, label: String): T =
         execute(url, label) { body -> json.decodeFromString<T>(body) }
 
     private suspend fun <T> execute(url: String, label: String, decode: (String) -> T): T {
@@ -81,16 +87,17 @@ class YouTubeApi(
         return withContext(Dispatchers.Default) { decode(body) }
     }
 
-    private suspend fun executeBody(url: String, label: String): String =
-        suspendCancellableCoroutine { continuation ->
-            val request = Request.Builder()
-                .url(url)
-                .apply {
-                    appTokenHeaders().forEach { (k, v) -> header(k, v) }
-                }
-                .get()
-                .build()
-            val call = client.newCall(request)
+    private suspend fun executeBody(url: String, label: String): String {
+        val request = Request.Builder()
+            .url(url)
+            .apply {
+                appTokenHeaders().forEach { (k, v) -> header(k, v) }
+            }
+            .get()
+            .build()
+        // 客户端首次构建会等待后台 TLS 初始化,放在 IO 线程,不阻塞主线程调用方。
+        val call = withContext(Dispatchers.IO) { effectiveClient.newCall(request) }
+        return suspendCancellableCoroutine { continuation ->
             continuation.invokeOnCancellation { call.cancel() }
             call.enqueue(object : Callback {
                 override fun onFailure(call: Call, e: IOException) {
@@ -116,6 +123,7 @@ class YouTubeApi(
                 }
             })
         }
+    }
 
     private fun apiException(statusCode: Int, body: String): ApiException {
         val parser = Json {
