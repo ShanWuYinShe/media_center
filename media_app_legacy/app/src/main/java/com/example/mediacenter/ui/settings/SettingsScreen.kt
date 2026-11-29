@@ -279,7 +279,7 @@ internal fun MainActivity.renderSettings() {
     val cacheSizeLabel = mediaCacheBytes.takeIf { it > 0 }?.let { bytes ->
         val mb = bytes / 1024 / 1024
         if (mb > 0) " (${mb}MB)" else " (<1MB)"
-    }.orEmpty("")
+    }.orEmpty()
     actionRow("清除播放缓存$cacheSizeLabel") {
         confirm(
             "清除播放缓存",

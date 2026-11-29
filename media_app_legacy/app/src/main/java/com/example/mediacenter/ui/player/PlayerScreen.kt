@@ -207,7 +207,7 @@ internal fun MainActivity.renderPlayer(state: MediaUiState) {
                                 // 本集播放完成:清掉该视频(含所有分P)的断点,下次进入不再从片尾续播。
                                 // PlaybackPositionStore 是唯一事实源,按 videoId 整体移除。
                                 state.playingVideo?.let { video ->
-                                    PlaybackPositionStore.remove(this@MainActivity, video.id)
+                                    PlaybackPositionStore.remove(this@renderPlayer, video.id)
                                 }
                                 viewModel.playNext()
                             }
