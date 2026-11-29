@@ -1,12 +1,10 @@
 package com.example.mediacenter.ui.details
 
 import android.graphics.Color
-import android.content.Context
 import android.view.Gravity
 import android.view.KeyEvent
 import android.view.View
 import android.view.ViewGroup
-import androidx.core.content.edit
 import androidx.core.view.isNotEmpty
 import android.widget.ScrollView
 import android.widget.FrameLayout
@@ -16,8 +14,6 @@ import com.example.mediacenter.MainActivity
 import com.example.mediacenter.data.PlaybackOption
 import com.example.mediacenter.data.PlaybackPositionStore
 import com.example.mediacenter.data.WatchHistory
-import com.example.mediacenter.data.playbackStorageKey
-import com.example.mediacenter.ui.player.loadPlaybackPositionFor
 import com.example.mediacenter.ui.MediaUiState
 import com.example.mediacenter.ui.setContent
 import com.example.mediacenter.ui.showAllPagesDialog
@@ -101,12 +97,17 @@ internal fun MainActivity.renderDetails(state: MediaUiState) {
         var descriptionDisclosureRef: View? = null
 
         // 与新版一致:返回入口带文字，触摸/鼠标可直接点；遥控器可 D-pad 聚焦，仍有 BACK 键。
-        val backButton = pill("返回", selected = false, heightDp = 48, horizontalPaddingDp = 20) {
+        val backButton = pill(
+            "返回",
+            selected = false,
+            heightDp = 48,
+            horizontalPaddingDp = 20,
+            onFocusChange = { focused ->
+                if (focused) detailFocusTarget = DetailFocusTarget.Back
+            },
+        ) {
             viewModel.back()
         }.apply {
-            onFocusChangeListener = View.OnFocusChangeListener { _, focused ->
-                if (focused) detailFocusTarget = DetailFocusTarget.Back
-            }
             setOnKeyListener { _, keyCode, event ->
                 if (event.action == KeyEvent.ACTION_DOWN && keyCode == KeyEvent.KEYCODE_DPAD_DOWN) {
                     if (descriptionDisclosureRef?.visibility == View.VISIBLE) {
@@ -342,15 +343,12 @@ internal fun MainActivity.renderDetails(state: MediaUiState) {
             val pages = state.currentPages
             val totalPages = pages?.totalPages ?: 0
             val currentPage = pages?.currentPage ?: 0
-            val lastWatchedPage = WatchHistory.pageOf(this, details.id)
-            val effectiveTargetPage = if (totalPages > 1 && currentPage == 0 && lastWatchedPage > 0 && lastWatchedPage < totalPages) {
-                lastWatchedPage
-            } else {
-                currentPage
-            }
-            val currentDuration = pages?.currentPageDurationSeconds ?: details.durationSeconds
-            val durationText = currentDuration?.let { formatDurationSeconds(it) }
-            val resumePositionMs = loadPlaybackPositionFor(details.id, effectiveTargetPage)
+            // 续播信息只读 state.resumeInfo(ViewModel.refreshResumeInfo 在 IO 线程读 SP/JSON 后写入,
+            // 已按 videoId 校验归属):上次看到分页在范围内时,断点按该页读取。
+            // 渲染层不再直接读 WatchHistory/PlaybackPositionStore,避免主线程 IO。
+            val resumeInfo = state.resumeInfo?.takeIf { it.videoId == details.id }
+            val effectiveTargetPage = resumeInfo?.page ?: currentPage
+            val resumePositionMs = resumeInfo?.positionMs ?: 0L
             val hasResume = resumePositionMs >= 30_000L
             if (hasResume) {
                 val resumeHint = if (effectiveTargetPage > 0) {
@@ -380,9 +378,11 @@ internal fun MainActivity.renderDetails(state: MediaUiState) {
             } else {
                 option
             }
+            // 与 normal 一致:「播放 · <清晰度 label>」/「继续播放 · <清晰度 label>」;
+            // 时长已由下方清晰度/选集信息表达,按钮文案不再拼时长,401dp 信息列放得下。
             val playButtonText = buildString {
-                if (hasResume) append("继续播放") else append("播放")
-                durationText?.let { append(" $it") }
+                append(if (hasResume) "继续播放" else "播放")
+                playOption.label.takeIf { it.isNotBlank() }?.let { append(" · $it") }
             }
             val playButton = primaryPill(
                 // 只放「播放 + 时长」:401dp 的信息列放不下「播放 + 时长 + 清晰度」,
@@ -419,13 +419,8 @@ internal fun MainActivity.renderDetails(state: MediaUiState) {
                         if (focused) detailFocusTarget = DetailFocusTarget.PlayFromStart
                     },
                     onClick = {
-                        val page = state.currentPages?.currentPage ?: 0
-                        PlaybackPositionStore.remove(this, playbackStorageKey(details.id, page))
+                        // 按 videoId 整体移除断点(含所有分P);旧的 playback/pos_<optionId> 键已不再写入。
                         PlaybackPositionStore.remove(this, details.id)
-                        getSharedPreferences("playback", Context.MODE_PRIVATE).edit {
-                            remove("pos_${details.id}")
-                            currentPlayerOptionId?.let { remove("pos_$it") }
-                        }
                         WatchHistory.resetProgress(this, details.id)
                         if (totalPages > 1 && currentPage != 0) {
                             viewModel.selectPage(0)
@@ -510,13 +505,16 @@ internal fun MainActivity.renderDetails(state: MediaUiState) {
             // 清晰度 chips:优先用 playurl 返回的可用清晰度列表(availableQualities,
             // 之前恒返回单选项导致这里永不渲染);兼容非 B 站 provider 的多选项
             // playbackOptions(此时 availableQualities 为空)。
+            // 选中态按 effectiveQn:用户手选的 qn,未手选时为当前播放 option 的 qn——
+            // 旧实现只在手选后高亮,首次进入没有任何一档高亮,看不出当前清晰度。
+            val effectiveQn = selectedQualityQn ?: option.qn
             val qualityChips = mutableListOf<View>()
             val qualities = state.availableQualities
             if (qualities.size > 1) {
                 qualities.take(5).forEach { quality ->
                     val chip = pill(
                         text = quality.label.ifBlank { "播放" },
-                        selected = quality.qn == selectedQualityQn,
+                        selected = quality.qn == effectiveQn,
                         heightDp = chipH,
                         horizontalPaddingDp = chipHPad,
                         onFocusChange = { focused ->
@@ -652,7 +650,9 @@ internal fun MainActivity.renderDetails(state: MediaUiState) {
             }
         }
 
-        state.error?.let {
+        // 错误行只在已有播放选项时叠加:options.isEmpty() 分支本身已用「暂无可播放视频」+
+        // 「刷新播放地址」表达同一错误,再叠一行 errorInline 会重复且挤压布局。
+        state.error?.takeIf { options.isNotEmpty() }?.let {
             info.addView(errorInline(it, detailErrorRetry), LinearLayout.LayoutParams(match(), wrap()).withTopMargin(dp(24)))
         }
 

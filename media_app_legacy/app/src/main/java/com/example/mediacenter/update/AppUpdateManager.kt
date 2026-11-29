@@ -24,17 +24,25 @@ import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.security.MessageDigest
 import java.util.concurrent.TimeUnit
+import kotlin.coroutines.resume
+import kotlin.coroutines.resumeWithException
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
+import okhttp3.Call
+import okhttp3.Callback
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import okhttp3.Response
 
 class AppUpdateManager(
     private val context: Context,
     private val api: MediaApi,
-    private val client: OkHttpClient = AppHttpClient.shared,
+    // 客户端按需获取:AppHttpClient.shared 首次访问会等待后台 TLS 初始化,不能在
+    // Activity 主线程构造本类时触发;真正下载在 IO 协程里才第一次访问。
+    private val injectedClient: OkHttpClient? = null,
     // PackageInstaller 需要用户确认时的确认 Intent 回调:必须由前台 Activity 启动
     // (Android 9+ 的后台 Activity 启动限制会静默拦截 receiver 里的 startActivity,
     // 模拟器实测确认框不出现)。默认空实现保证既有调用方兼容。
@@ -45,6 +53,7 @@ class AppUpdateManager(
     // 由 MainActivity 弹「更新失败」提示,不再静默停在旧版本。
     private val onInstallFailed: (String) -> Unit = {},
 ) {
+    private val client: OkHttpClient by lazy { injectedClient ?: AppHttpClient.shared }
     private var installReceiver: BroadcastReceiver? = null
     // 安装结果广播的兜底注销时限:用户取消安装/系统吞掉结果时,receiver 不能
     // 一直挂到进程结束;超时后自行注销(再次安装时先注销旧 receiver)。
@@ -148,7 +157,7 @@ class AppUpdateManager(
                 .url(update.apkUrl)
                 .get()
                 .build()
-            client.newCall(request).execute().use { response ->
+            awaitDownload(request) { response ->
                 if (!response.isSuccessful) {
                     throw IllegalStateException("download returned ${response.code()}")
                 }
@@ -196,6 +205,40 @@ class AppUpdateManager(
             runCatching { if (target.isFile) target.delete() }
             throw error
         }
+    }
+
+    /**
+     * 异步执行下载并在 OkHttp 线程上消费响应体:协程取消(页面销毁/重试)时立即
+     * call.cancel() 中断在途传输,不占用 IO 线程等待阻塞式 execute()。
+     */
+    private suspend fun awaitDownload(request: Request, consume: (Response) -> Unit) {
+        suspendCancellableCoroutine<Unit> { continuation ->
+            val call = client.newCall(request)
+            continuation.invokeOnCancellation { call.cancel() }
+            call.enqueue(object : Callback {
+                override fun onFailure(call: Call, e: IOException) {
+                    if (continuation.isActive) continuation.resumeWithException(e)
+                }
+
+                override fun onResponse(call: Call, response: Response) {
+                    try {
+                        response.use(consume)
+                        if (continuation.isActive) continuation.resume(Unit)
+                    } catch (error: Throwable) {
+                        if (continuation.isActive) continuation.resumeWithException(error)
+                    }
+                }
+            })
+        }
+    }
+
+    /**
+     * 释放资源(Activity onDestroy 调用):注销安装结果广播并移除超时兜底,避免
+     * receiver 泄漏到进程结束;幂等。
+     */
+    fun release() {
+        unregisterInstallReceiver(installReceiver)
+        pendingApk = null
     }
 
     fun canInstallPackages(): Boolean {

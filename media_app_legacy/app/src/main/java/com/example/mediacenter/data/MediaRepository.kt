@@ -3,7 +3,7 @@ package com.example.mediacenter.data
 import android.content.Context
 import android.content.SharedPreferences
 import com.example.mediacenter.log.AppLog
-import java.util.concurrent.atomic.AtomicBoolean
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.withTimeoutOrNull
 
@@ -31,9 +31,7 @@ class MediaRepository(
         // legacy 只跑在 API19 老盒子上:YouTube 服务端按清晰度降序返回全部档位,
         // 自动起播收敛到 ≤720P(弱解码/弱网不先卡缓冲);手动切清晰度不受影响。
         const val MAX_INITIAL_QUALITY_QN = 720
-        // 客户端关键词搜索时最多拉取的分类页数(每页 ≤ pageSize 条),用于扩大命中范围。
-        // 服务端单分类通常几百条,5 页 × 18 ≈ 90 条已足够覆盖常见搜索词。
-        const val SEARCH_MAX_PAGES = 5
+
         // 凭证缓存时长:凭证变化很少,避免每次 providers()/bootstrap 重复请求。
         const val CredentialsTtlMs = 5 * 60 * 1000L
     }
@@ -59,7 +57,10 @@ class MediaRepository(
         return coroutineScope {
             val response = try {
                 api.bootstrap(requestedProvider)
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
+                // 旧服务端没有聚合端点或瞬时失败:退回 providers → categories 两次请求。
                 AppLog.w("Repo", "bootstrap failed, fallback to providers+categories: ${e.message}", e)
                 return@coroutineScope providers() to categories()
             }
@@ -122,6 +123,8 @@ class MediaRepository(
                 }
             }
             credentialsLoadedAtMs = now
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
             AppLog.w("Repo", "failed to fetch provider credentials, using no-credential mode", e)
         }
@@ -131,8 +134,9 @@ class MediaRepository(
     override suspend fun categories(): List<ContentCategory> = api.categories(currentProvider).items.orEmpty()
 
     // 服务端无全局 search endpoint;分类浏览用 categoryVideos,关键词搜索在已加载的
-    // 分类数据上做客户端标题/简介过滤。query 非空时拉取多页(最多 SEARCH_MAX_PAGES)
-    // 以扩大命中范围,过滤后分页返回;query 为空则原样返回服务端分页。
+    // 关键词搜索按 provider 分发:bilibili/youtube 走服务端实时通道(见下),其余 provider
+    // 调服务端目录搜索 /search(已审核目录内过滤,服务端分页);query 为空则是分类浏览,
+    // 原样转发服务端分页。
     //
     // 例外:youtube provider 的关键词搜索走实时上游通道(Data API,见 YouTubeApi)——
     // YouTube 内容不要求先入库,分类内过滤搜不到实时内容;此时忽略 categoryId。
@@ -198,31 +202,15 @@ class MediaRepository(
                 items = resp.items.orEmpty(),
             )
         }
-        // 关键词搜索:拉取多页后客户端过滤。只做一次(非分页拉取),命中数足够时截断。
-        val keywords = trimmed.split(Regex("\\s+")).filter { it.isNotEmpty() }
-        val accumulated = ArrayList<VideoSummary>(SEARCH_MAX_PAGES * pageSize)
-        for (p in 1..SEARCH_MAX_PAGES) {
-            val resp = api.categoryVideos(currentProvider, categoryId, p, pageSize)
-            val items = resp.items.orEmpty()
-            if (items.isEmpty()) break
-            accumulated.addAll(items)
-            if (accumulated.size >= resp.total) break
-        }
-        val filtered = accumulated.filter { v ->
-            val title = v.title
-            val desc = v.description.orEmpty()
-            // 所有关键词都命中(标题或简介,忽略大小写)才算匹配
-            keywords.all { kw ->
-                title.contains(kw, ignoreCase = true) || desc.contains(kw, ignoreCase = true)
-            }
-        }
+        // 其余 provider 的关键词搜索:服务端目录搜索(GET /search?q=&provider=&page=),
+        // 已审核目录内按标题/简介过滤并分页;不在客户端拉多页二次过滤。
+        val resp = api.search(trimmed, currentProvider, page, pageSize)
         return SearchResponse(
             query = query,
-            page = 1,
-            pageSize = filtered.size,
-            total = filtered.size,
-            // 一次性返回全部命中(已分页拉取过);UI 的 loadMore 会因 canLoadMore 判断禁用
-            items = filtered,
+            page = page,
+            pageSize = resp.pageSize,
+            total = resp.total,
+            items = resp.items,
         )
     }
 

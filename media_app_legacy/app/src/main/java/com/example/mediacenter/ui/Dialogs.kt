@@ -438,6 +438,8 @@ internal fun MainActivity.showOptionListDialog(
 
             init {
                 row.gravity = Gravity.CENTER_VERTICAL
+                // 可聚焦行热区下限 48dp(两行标题时随内容撑高),不被父布局压缩。
+                row.minimumHeight = dp(48)
                 row.setPadding(dp(4), dp(8), dp(4), dp(8))
                 row.isFocusable = true
                 row.isClickable = true
@@ -509,6 +511,7 @@ internal fun MainActivity.showOptionListDialog(
                     // 显式 match 宽度:整行高亮是 TV 列表的焦点范式,也让标题的
                     // weight=1 真正填满;否则行宽退化成 wrap,焦点框只有一小条。
                     layoutParams = RecyclerView.LayoutParams(match(), wrap())
+                    minimumHeight = dp(48)
                 }
                 return OptionRowHolder(row)
             }
@@ -527,7 +530,7 @@ internal fun MainActivity.showOptionListDialog(
             clipToPadding = false
         }
         card.addView(recycler, LinearLayout.LayoutParams(match(), 0, 1f).withTopMargin(dp(12)))
-        val close = primaryPill("关闭", heightDp = 48, horizontalPaddingDp = 28) { dismiss() }
+        val close = pill("关闭", selected = true, heightDp = 48, horizontalPaddingDp = 28) { dismiss() }
         card.addView(close, LinearLayout.LayoutParams(wrap(), dp(48)).withTopMargin(dp(16)))
         setContentView(card)
         window?.setBackgroundDrawableResource(android.R.color.transparent)
@@ -826,20 +829,29 @@ internal fun MainActivity.promptInstallUpdate(result: UpdateDownloadResult.Ready
     }
 
 internal fun MainActivity.handleInstallLaunch(result: InstallLaunchResult, apk: File) {
-        val activity = this
-        when (result) {
-            InstallLaunchResult.Started -> {
-                pendingUpdateApk = null
-            }
-            InstallLaunchResult.NeedsPermission -> {
-                // API 26+ 需"安装未知应用"权限:引导去系统设置开启,onResume 时自动重试。
-                // 保留 pendingUpdateApk,用户从设置页返回后 handleInstallLaunch 会再走一次。
-                showUpdateMessage("安装更新需要先允许“安装未知应用”权限")
+    when (result) {
+        InstallLaunchResult.Started -> {
+            pendingUpdateApk = null
+            installPermissionRequested = false
+        }
+        InstallLaunchResult.NeedsPermission -> {
+            // API 26+ 需"安装未知应用"权限:引导去系统设置开启。只自动拉起一次权限页
+            // (installPermissionRequested 标记),避免用户从设置返回时 onResume 再次
+            // launch → 又跳设置,形成循环;保留 pendingUpdateApk,用户再点「立即安装」时重走。
+            showUpdateMessage("安装更新需要先允许“安装未知应用”权限")
+            if (!installPermissionRequested) {
+                installPermissionRequested = true
                 appUpdateManager.launchInstallPermissionSettings()
             }
-            is InstallLaunchResult.Failed -> showUpdateMessage(result.message)
+        }
+        is InstallLaunchResult.Failed -> {
+            // 安装失败(包损坏/系统拒绝等):清掉待安装包,不再反复尝试同一文件。
+            pendingUpdateApk = null
+            installPermissionRequested = false
+            showUpdateMessage(result.message)
         }
     }
+}
 
 internal fun MainActivity.showUpdateMessage(message: String) {
         val activity = this
@@ -851,8 +863,8 @@ internal fun MainActivity.showUpdateMessage(message: String) {
                 background = rounded(Colors.SURFACE_ELEVATED, 22, 1, Colors.GlassBorder)
             }
             card.addView(label(message, 17f, Colors.TEXT_SECONDARY, maxLines = 6), linearMatch())
-            val close = pill("知道了", selected = true, heightDp = 44, horizontalPaddingDp = 24) { dismiss() }
-            card.addView(close, LinearLayout.LayoutParams(wrap(), dp(44)).withTopMargin(dp(16)))
+            val close = pill("知道了", selected = true, heightDp = 48, horizontalPaddingDp = 24) { dismiss() }
+            card.addView(close, LinearLayout.LayoutParams(wrap(), dp(48)).withTopMargin(dp(16)))
             setContentView(card)
             window?.setBackgroundDrawableResource(android.R.color.transparent)
             applySafeDialogLayout(0.42f)
@@ -884,13 +896,13 @@ internal fun MainActivity.showUpdateFailureDialog(
                 clipChildren = false
                 clipToPadding = false
             }
-            val retry = primaryPill("重试", heightDp = 44, horizontalPaddingDp = 24) {
+            val retry = primaryPill("重试", heightDp = 48, horizontalPaddingDp = 24) {
                 dismiss()
                 onRetry()
             }
-            val close = pill("知道了", selected = false, heightDp = 44, horizontalPaddingDp = 24) { dismiss() }
-            actions.addView(retry, LinearLayout.LayoutParams(wrap(), dp(44)).withEndMargin(dp(12)))
-            actions.addView(close, LinearLayout.LayoutParams(wrap(), dp(44)))
+            val close = pill("知道了", selected = false, heightDp = 48, horizontalPaddingDp = 24) { dismiss() }
+            actions.addView(retry, LinearLayout.LayoutParams(wrap(), dp(48)).withEndMargin(dp(12)))
+            actions.addView(close, LinearLayout.LayoutParams(wrap(), dp(48)))
             card.addView(actions, LinearLayout.LayoutParams(wrap(), wrap()).withTopMargin(dp(16)))
             setContentView(card)
             window?.setBackgroundDrawableResource(android.R.color.transparent)
@@ -940,6 +952,8 @@ internal fun MainActivity.showWatchHistoryManageDialog(
         actions.addView(cancelBtn, LinearLayout.LayoutParams(match(), dp(48)).withTopMargin(dp(10)))
         card.addView(actions, linearMatch())
         setContentView(card)
+        // 与其它弹窗一致:窗口背景透明,否则系统默认 Dialog 底色会在圆角卡片外露出一圈。
+        window?.setBackgroundDrawableResource(android.R.color.transparent)
         applySafeDialogLayout(0.46f)
         setOnShowListener {
             removeBtn.requestFocus()

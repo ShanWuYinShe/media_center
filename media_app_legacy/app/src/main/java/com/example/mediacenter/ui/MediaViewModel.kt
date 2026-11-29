@@ -16,6 +16,8 @@ import com.example.mediacenter.data.PlaybackQuality
 import com.example.mediacenter.data.PlaybackResult
 import com.example.mediacenter.data.ProviderInfo
 import com.example.mediacenter.data.SearchHistory
+import com.example.mediacenter.data.SearchHistoryCore
+import com.example.mediacenter.data.playbackStorageKey
 import com.example.mediacenter.data.VideoDetails
 import com.example.mediacenter.MediaCenterApp
 import com.example.mediacenter.data.VideoSummary
@@ -74,6 +76,23 @@ data class MediaUiState(
     val currentPages: PlaybackPages? = null,
     // 当前视频全部可用清晰度(播放页清晰度切换弹窗数据源)。
     val availableQualities: List<PlaybackQuality> = emptyList(),
+    // 服务端总条数(首页分类标题「共 N 部」);0 = 未知,UI 回退到已加载条数。
+    val total: Int = 0,
+    // 搜索面板「最近搜索」:IO 读取后写入,渲染层只读。
+    val searchHistory: List<String> = emptyList(),
+    // 详情页续播信息(断点/上次分页):IO 读取后写入,渲染层只读;按 videoId 校验归属。
+    val resumeInfo: ResumeInfo? = null,
+    // 播放页错误是否为「切换清晰度失败」:遮罩标题与「重试」动作据此区分(重切目标 qn)。
+    val errorIsQualitySwitch: Boolean = false,
+    val failedQualityQn: Int = 0,
+)
+
+/** 详情页续播信息:上次观看的分页 + 该页可恢复的断点位置(0 表示无断点)。 */
+data class ResumeInfo(
+    val videoId: String,
+    val page: Int,
+    val lastWatchedPage: Int,
+    val positionMs: Long,
 )
 
 /**
@@ -86,7 +105,8 @@ data class MediaUiState(
  *
  * 用法与 [runCatching] 完全一致,只是更安全。
  */
-private inline fun <T> runCatchingCancellable(block: () -> T): Result<T> {    return try {
+private inline fun <T> runCatchingCancellable(block: () -> T): Result<T> {
+    return try {
         Result.success(block())
     } catch (e: CancellationException) {
         throw e
@@ -122,6 +142,8 @@ class MediaViewModel(private val repository: MediaRepositoryApi) : ViewModel() {
     private var detailsJob: Job? = null
     private var recoveryJob: Job? = null
     private var playbackPrefetchJob: Job? = null
+    // 详情页续播信息读取 job:切视频/切页时取消上一次,避免迟到回写。
+    private var resumeInfoJob: Job? = null
     // 首页分类加载(loadCategoriesAndSearch)专用 job:失败自动重试期间可被
     // 用户手动 retry 安全替换,不会出现两个重试循环并存。
     private var loadHomeJob: Job? = null
@@ -247,12 +269,12 @@ class MediaViewModel(private val repository: MediaRepositoryApi) : ViewModel() {
             }
         }
     }
-
     init {
         // 凭证单独在后台拉取:不再阻塞首页 bootstrap(旧实现 await 凭证,
         // 弱网下首屏会被凭证接口的 15s×3 重试拖到半分钟以上)。
         viewModelScope.launch { repository.refreshCredentials() }
         refreshWatchHistory()
+        refreshSearchHistory()
         viewModelScope.launch {
             // 冷启动 SWR:先用上次首屏快照渲染,再后台静默刷新;快照不可用则走原流程。
             val restored = restoreHomeSnapshot()
@@ -301,14 +323,12 @@ class MediaViewModel(private val repository: MediaRepositoryApi) : ViewModel() {
     }
 
     /**
-     * 退出搜索模式(BACK /「清除」):清空关键词并回到当前分类浏览。
+     * 关闭搜索面板(BACK /「取消」)且面板里已是搜索结果时:清空关键词并恢复当前分类浏览。
      *
-     * 旧实现只清了 MainActivity.searchVisible,state.query 仍是旧关键词;而
-     * selectCategory 命中"已选中分类"时直接 return,导致默认分类下按 BACK 或
-     * 清除完全没有反应(非默认分类则会跳回第一个分类、丢失浏览位置)。这里
-     * 显式清 query,并优先复用分类缓存避免重新请求。
+     * 首页本身不再承载搜索结果(结果只在搜索面板内渲染),因此关闭面板必须显式清 query
+     * 并把 items 换回分类内容;优先复用分类缓存避免重新请求。
      */
-    fun exitSearch() {
+    fun closeSearch() {
         val current = mutableState.value
         val categoryId = current.selectedCategoryId
         searchJob?.cancel()
@@ -319,6 +339,11 @@ class MediaViewModel(private val repository: MediaRepositoryApi) : ViewModel() {
             mutableState.update {
                 it.copy(query = "", loading = false, error = null, selected = null, playing = null)
             }
+            return
+        }
+        if (categoryId == HomeContinueTabId) {
+            mutableState.update { it.copy(query = "", error = null) }
+            loadContinueTab()
             return
         }
         pendingCategoryId = categoryId
@@ -334,6 +359,7 @@ class MediaViewModel(private val repository: MediaRepositoryApi) : ViewModel() {
                 it.copy(
                     query = "",
                     selectedCategoryId = categoryId,
+                    total = 0,
                     loading = true,
                     error = null,
                     items = emptyList(),
@@ -347,10 +373,125 @@ class MediaViewModel(private val repository: MediaRepositoryApi) : ViewModel() {
         }
     }
 
+    /** 搜索面板「最近搜索」:IO 读取后写入 state,渲染层只读。 */
+    private fun refreshSearchHistory() {
+        val context = MediaCenterApp.instance ?: return
+        viewModelScope.launch {
+            val entries = withContext(Dispatchers.IO) { SearchHistory.entries(context) }
+            mutableState.update { it.copy(searchHistory = entries) }
+        }
+    }
+
+    /** 记录一次搜索关键词(SP/JSON 写入放 IO 线程),并刷新「最近搜索」。 */
+    private fun recordSearchHistory(query: String) {
+        val context = MediaCenterApp.instance ?: return
+        viewModelScope.launch {
+            withContext(Dispatchers.IO) { SearchHistory.record(context, query) }
+            mutableState.update { it.copy(searchHistory = SearchHistoryCore.upsert(it.searchHistory, query)) }
+        }
+    }
+
+    /** 设置页「清除搜索历史」:IO 清空后刷新 state。 */
+    fun clearSearchHistory() {
+        val context = MediaCenterApp.instance ?: return
+        viewModelScope.launch {
+            withContext(Dispatchers.IO) { SearchHistory.clear(context) }
+            mutableState.update { it.copy(searchHistory = emptyList()) }
+        }
+    }
+
+    /**
+     * 「继续观看」数据来自本地观看历史(SP/JSON 读取放 IO 线程),读取完成后再落到 state。
+     */
+    private fun loadContinueTab() {
+        val context = MediaCenterApp.instance ?: return
+        viewModelScope.launch {
+            val entries = withContext(Dispatchers.IO) { WatchHistory.entries(context) }
+            mutableState.update { state ->
+                if (state.selectedCategoryId != HomeContinueTabId) {
+                    state.copy(watchEntries = entries)
+                } else {
+                    state.copy(
+                        query = "",
+                        selectedCategoryId = HomeContinueTabId,
+                        items = continueItems(entries, state.currentProvider),
+                        watchEntries = entries,
+                        total = 0,
+                        page = 1,
+                        canLoadMore = false,
+                        loading = false,
+                        loadingMore = false,
+                        loadMoreError = null,
+                        error = null,
+                    )
+                }
+            }
+        }
+    }
+
+    private fun continueItems(entries: List<WatchEntry>, provider: String): List<VideoSummary> =
+        entries
+            .filter { it.provider == provider && it.positionSeconds >= 30 }
+            .map { entry ->
+                val summary = entry.toVideoSummary()
+                if (entry.page > 0) {
+                    summary.copy(title = "第 ${entry.page + 1} 集 · ${summary.title}")
+                } else {
+                    summary
+                }
+            }
+
+    /**
+     * 播放页登记观看记录(WatchHistory.upsert 是 SP/JSON 写入,放 IO 线程)。
+     */
+    fun trackWatchProgress(entry: WatchEntry) {
+        val context = MediaCenterApp.instance ?: return
+        viewModelScope.launch(Dispatchers.IO) { WatchHistory.upsert(context, entry) }
+    }
+
+    /**
+     * 详情页续播信息(上次分页 + 该页断点):SP/JSON 读取放 IO 线程后写入 state,
+     * renderDetails 只读 state。多P视频上次看到的分页在范围内时,断点按该页读取。
+     */
+    fun refreshResumeInfo() {
+        val current = mutableState.value
+        val details = current.selected ?: return
+        val context = MediaCenterApp.instance ?: return
+        val pages = current.currentPages
+        val totalPages = pages?.totalPages ?: 0
+        val currentPage = pages?.currentPage ?: 0
+        val pageDurationSeconds = pages?.currentPageDurationSeconds ?: details.durationSeconds ?: 0L
+        resumeInfoJob?.cancel()
+        resumeInfoJob = viewModelScope.launch {
+            val info = withContext(Dispatchers.IO) {
+                val lastWatched = WatchHistory.pageOf(context, details.id)
+                val targetPage = if (totalPages > 1 && currentPage == 0 && lastWatched > 0 && lastWatched < totalPages) {
+                    lastWatched
+                } else {
+                    currentPage
+                }
+                ResumeInfo(
+                    videoId = details.id,
+                    page = targetPage,
+                    lastWatchedPage = lastWatched,
+                    // 传入时长让「距结尾不足 15s 视为看完」生效,看完的视频不再从片尾续播
+                    positionMs = PlaybackPositionStore.resumePosition(
+                        context,
+                        playbackStorageKey(details.id, targetPage),
+                        pageDurationSeconds * 1000L,
+                    ),
+                )
+            }
+            mutableState.update { state ->
+                if (state.selected?.id != info.videoId) state else state.copy(resumeInfo = info)
+            }
+        }
+    }
+
     fun search(
         query: String,
-        // 关键词搜索与分类浏览都限定在当前选中分类内——服务端无全局搜索接口,
-        // 客户端聚合过滤依赖 categoryId;传 null 会直接返回空结果。
+        // 空关键词 = 分类浏览,按 categoryId 拉分类视频;关键词搜索按 provider 分发
+        // (bilibili/youtube 走服务端实时通道,其余走 /search),不再依赖 categoryId。
         categoryId: String? = mutableState.value.selectedCategoryId,
         // 冷启动快照已渲染时以静默方式刷新:不闪加载态、失败保留快照内容。
         silent: Boolean = false,
@@ -369,35 +510,20 @@ class MediaViewModel(private val repository: MediaRepositoryApi) : ViewModel() {
             return
         }
         if (query.isNotBlank()) {
-            MediaCenterApp.instance?.let { SearchHistory.record(it, query) }
+            recordSearchHistory(query)
         }
         if (query.isBlank() && categoryId == HomeContinueTabId) {
-            val context = MediaCenterApp.instance
-            val entries = context?.let { WatchHistory.entries(it) } ?: emptyList()
-            val continueItems = entries
-                .filter { it.provider == mutableState.value.currentProvider && it.positionSeconds >= 30 }
-                .map { entry ->
-                    val summary = entry.toVideoSummary()
-                    if (entry.page > 0) {
-                        summary.copy(title = "第 ${entry.page + 1} 集 · ${summary.title}")
-                    } else {
-                        summary
-                    }
-                }
+            // 「继续观看」读本地观看历史(IO),读取完成后再落 state。
             mutableState.update {
                 it.copy(
                     query = "",
                     selectedCategoryId = HomeContinueTabId,
-                    items = continueItems,
-                    watchEntries = entries,
-                    page = 1,
-                    canLoadMore = false,
-                    loading = false,
-                    loadingMore = false,
-                    loadMoreError = null,
+                    total = 0,
+                    loading = it.selectedCategoryId != HomeContinueTabId,
                     error = null,
                 )
             }
+            loadContinueTab()
             return
         }
         // 防御:服务端要求 q / category 至少一个,空 + null 直接拒绝避免反复 400。
@@ -435,6 +561,7 @@ class MediaViewModel(private val repository: MediaRepositoryApi) : ViewModel() {
                             query = query,
                             selectedCategoryId = categoryId,
                             items = emptyList(),
+                            total = 0,
                             loading = true,
                             loadingMore = false,
                             loadMoreError = null,
@@ -456,16 +583,16 @@ class MediaViewModel(private val repository: MediaRepositoryApi) : ViewModel() {
                     repository.search(query, effectiveCategoryId, page = 1, pageSize = PageSize)
                 }
                     .onSuccess { response ->
-                        // 关键词搜索一般是一次性聚合不分页;例外是 bilibili 全站实时搜索
-                        // (服务端按页代理 B 站官方接口),与分类浏览一样可以续页。
-                        val canLoadMoreFirstPage = (query.isBlank() || repository.currentProvider == "bilibili") &&
-                            repository.currentProvider != "youtube" &&
+                        // 关键词搜索一般不分页;例外是 bilibili 全站实时搜索(服务端按页代理
+                        // B 站官方接口)与其余 provider 的目录搜索(服务端分页),与分类浏览一样可以续页;
+                        // youtube 实时搜索是一次性聚合,不续页。
+                        val canLoadMoreFirstPage = repository.currentProvider != "youtube" &&
                             response.items.size >= PageSize
                         mutableState.update { state ->
                             state.copy(
                                 items = response.items,
+                                total = response.total,
                                 loading = if (isSilent || state.isContentScreen) state.loading else false,
-                                // 关键词搜索是一次性客户端聚合(已拉取多页),不分页;仅分类浏览才支持 loadMore。
                                 canLoadMore = canLoadMoreFirstPage,
                                 page = 1,
                                 loadMoreError = null,
@@ -574,6 +701,7 @@ class MediaViewModel(private val repository: MediaRepositoryApi) : ViewModel() {
                 val merged = (state.items + response.items).distinctBy { it.id }
                 state.copy(
                     items = merged,
+                    total = response.total,
                     loadingMore = false,
                     loadMoreError = null,
                     canLoadMore = repository.currentProvider != "youtube" && response.items.size >= PageSize,
@@ -648,27 +776,16 @@ class MediaViewModel(private val repository: MediaRepositoryApi) : ViewModel() {
             searchJob?.cancel()
             categoryRefreshJob?.cancel()
             pendingAutoAdvanceFromId = null
-            val context = MediaCenterApp.instance
-            val entries = context?.let { WatchHistory.entries(it) } ?: emptyList()
-            val continueItems = entries
-                .filter { it.provider == mutableState.value.currentProvider && it.positionSeconds >= 30 }
-                .map { entry ->
-                    val summary = entry.toVideoSummary()
-                    if (entry.page > 0) {
-                        summary.copy(title = "第 ${entry.page + 1} 集 · ${summary.title}")
-                    } else {
-                        summary
-                    }
-                }
+            // 先切到「继续观看」并转圈,观看历史在 IO 线程读完后再落 items。
             mutableState.update {
                 it.copy(
                     query = "",
                     selectedCategoryId = HomeContinueTabId,
-                    items = continueItems,
-                    watchEntries = entries,
+                    items = emptyList(),
+                    total = 0,
                     page = 1,
                     canLoadMore = false,
-                    loading = false,
+                    loading = true,
                     loadingMore = false,
                     loadMoreError = null,
                     error = null,
@@ -679,6 +796,7 @@ class MediaViewModel(private val repository: MediaRepositoryApi) : ViewModel() {
                     availableQualities = emptyList(),
                 )
             }
+            loadContinueTab()
             return
         }
         pendingCategoryId = category.id
@@ -695,6 +813,11 @@ class MediaViewModel(private val repository: MediaRepositoryApi) : ViewModel() {
             // (重复请求在老盒子弱网下要多等一个完整 RTT)。等不到就走原阻塞加载。
             val inFlight = categoryPrefetchInFlight[category.id]
             if (inFlight != null) {
+                // 等待期间先把 chip 切到目标分类并亮起 loading,避免用户按了 chip 看起来
+                // 毫无反应(旧实现静默等待,弱网下要等一个 RTT 才有变化)。
+                mutableState.update {
+                    it.copy(selectedCategoryId = category.id, query = "", total = 0, loading = true, error = null)
+                }
                 viewModelScope.launch {
                     inFlight.join()
                     if (pendingCategoryId != category.id) return@launch
@@ -736,6 +859,7 @@ class MediaViewModel(private val repository: MediaRepositoryApi) : ViewModel() {
                     mutableState.update {
                         it.copy(
                             items = continueItems,
+                            total = 0,
                             canLoadMore = false,
                             loading = false,
                             error = null,
@@ -789,6 +913,7 @@ class MediaViewModel(private val repository: MediaRepositoryApi) : ViewModel() {
                 query = "",
                 selectedCategoryId = categoryId,
                 items = cached.items,
+                total = 0,
                 loading = false,
                 loadingMore = false,
                 loadMoreError = null,
@@ -904,6 +1029,8 @@ class MediaViewModel(private val repository: MediaRepositoryApi) : ViewModel() {
                 it.copy(
                     loading = true,
                     error = null,
+                    errorIsQualitySwitch = false,
+                    failedQualityQn = 0,
                     currentPages = null,
                     availableQualities = emptyList(),
                 )
@@ -921,6 +1048,7 @@ class MediaViewModel(private val repository: MediaRepositoryApi) : ViewModel() {
                             currentPages = cached.pages,
                             availableQualities = cached.availableQualities)
                 }
+                refreshResumeInfo()
                 if (autoPlay) {
                     val p = cached.pages
                     if (page > 0 && p != null && page < p.totalPages) {
@@ -937,6 +1065,8 @@ class MediaViewModel(private val repository: MediaRepositoryApi) : ViewModel() {
             // 避免 1~3s 内把「暂无可播放视频」误报成错误(此前会闪错误态,
             // 解析成功整页重建后焦点还会丢失)。
             mutableState.update { it.copy(selected = details, loading = true) }
+            // 先按首页读一次断点(分页信息未知);解析完成后再按真实分页刷新。
+            refreshResumeInfo()
             runCatchingCancellable { repository.playbackOptions(details) }
                 .onSuccess { result ->
                     currentPlaybackQn = result.options.firstOrNull()?.qn ?: 0
@@ -958,6 +1088,7 @@ class MediaViewModel(private val repository: MediaRepositoryApi) : ViewModel() {
                                    currentPages = result.pages,
                                    availableQualities = result.availableQualities)
                     }
+                    refreshResumeInfo()
                     if (autoPlay) {
                         val p = result.pages
                         if (page > 0 && p != null && page < p.totalPages) {
@@ -975,6 +1106,7 @@ class MediaViewModel(private val repository: MediaRepositoryApi) : ViewModel() {
                         state.copy(
                             loading = false,
                             error = error.message ?: "解析播放地址失败",
+                            errorIsQualitySwitch = false,
                         )
                     }
                 }
@@ -1017,7 +1149,9 @@ class MediaViewModel(private val repository: MediaRepositoryApi) : ViewModel() {
             val match = cached.firstOrNull { it.id == stream.id }
                 ?: cached.firstOrNull { it.label == stream.label }
             if (match != null) {
-                mutableState.update { it.copy(playing = match, playingVideo = video) }
+                mutableState.update {
+                    it.copy(playing = match, playingVideo = video, errorIsQualitySwitch = false, failedQualityQn = 0)
+                }
                 return
             }
         }
@@ -1032,17 +1166,23 @@ class MediaViewModel(private val repository: MediaRepositoryApi) : ViewModel() {
                         ?: options.firstOrNull { it.label == stream.label }
                         ?: options.firstOrNull()
                     mutableState.update { state ->
+                        // 用户已切到别的视频:迟到的解析结果不写回,只复位 loading。
                         if (state.selected?.id != selected.id) {
                             state.copy(loading = false)
                         } else if (freshStream == null) {
+                            // 解析成功但一档可播地址都没有:与 HEAD 原逻辑一致,给出错误而非 playing=null。
                             state.copy(
                                 loading = false,
                                 playing = null,
                                 error = "该视频暂无可播放清晰度",
+                                errorIsQualitySwitch = false,
+                                failedQualityQn = 0,
                             )
                         } else {
                             state.copy(
                                 loading = false,
+                                errorIsQualitySwitch = false,
+                                failedQualityQn = 0,
                                 selected = state.selected.copy(playbackOptions = options),
                                 playing = freshStream,
                                 playingVideo = video ?: state.playingVideo,
@@ -1059,6 +1199,7 @@ class MediaViewModel(private val repository: MediaRepositoryApi) : ViewModel() {
                                 loading = false,
                                 playing = null,
                                 error = error.message ?: "刷新播放地址失败",
+                                errorIsQualitySwitch = false,
                             )
                         }
                     }
@@ -1068,6 +1209,11 @@ class MediaViewModel(private val repository: MediaRepositoryApi) : ViewModel() {
 
     // 切换到指定清晰度后播放，重新请求 playurl 获取该清晰度的 durl。
     private fun switchQuality(selected: VideoDetails, stream: PlaybackOption, video: VideoSummary?) {
+        if (stream.qn > 0 && stream.qn == currentPlaybackQn) {
+            // 同档无需重新解析(直接复用当前流);详情页/播放页同档再点一次只会白等 5~15s。
+            AppLog.i("Playback", "switchQuality ignored: same qn ${stream.qn}")
+            return
+        }
         detailsJob?.cancel()
         recoveryJob?.cancel()
         detailsJob = viewModelScope.launch {
@@ -1075,6 +1221,8 @@ class MediaViewModel(private val repository: MediaRepositoryApi) : ViewModel() {
                 it.copy(
                     loading = true,
                     error = null,
+                    errorIsQualitySwitch = false,
+                    failedQualityQn = 0,
                     recoveringPlayback = false,
                     switchingQuality = true,
                 )
@@ -1094,6 +1242,8 @@ class MediaViewModel(private val repository: MediaRepositoryApi) : ViewModel() {
                         state.copy(
                             loading = false,
                             switchingQuality = false,
+                            errorIsQualitySwitch = false,
+                            failedQualityQn = 0,
                             selected = state.selected.copy(playbackOptions = result.options),
                             playing = fresh,
                             playingVideo = video ?: state.playingVideo,
@@ -1101,6 +1251,7 @@ class MediaViewModel(private val repository: MediaRepositoryApi) : ViewModel() {
                             availableQualities = result.availableQualities,
                         )
                     }
+                    refreshResumeInfo()
                 }
                 .onFailure { error ->
                     mutableState.update { state ->
@@ -1108,7 +1259,10 @@ class MediaViewModel(private val repository: MediaRepositoryApi) : ViewModel() {
                         state.copy(
                             loading = false,
                             switchingQuality = false,
+                            // 标记为切档失败:播放页遮罩标题改「切换清晰度失败」,「重试」重切目标 qn
                             error = error.message ?: "切换清晰度失败",
+                            errorIsQualitySwitch = true,
+                            failedQualityQn = stream.qn,
                         )
                     }
                 }
@@ -1188,12 +1342,14 @@ class MediaViewModel(private val repository: MediaRepositoryApi) : ViewModel() {
         )
         playbackRecoveryAttempts = 0
         // 错误处理:清 playing 保留 selected(无论是原本就有,还是 fallback 的占位),
-        // 让 UI 留在详情页显示错误原因。一次 update 避免详情页先无错误渲染再闪现错误。
+        // 让 UI 留在详情页显示错误原因。
         mutableState.update {
             it.copy(
                 selected = fallbackSelected ?: it.selected,
                 playing = null,
                 error = message,
+                errorIsQualitySwitch = false,
+                failedQualityQn = 0,
             )
         }
     }
@@ -1301,7 +1457,7 @@ class MediaViewModel(private val repository: MediaRepositoryApi) : ViewModel() {
         detailsJob?.cancel()
         recoveryJob?.cancel()
         detailsJob = viewModelScope.launch {
-            mutableState.update { it.copy(loading = true, error = null, recoveringPlayback = false, switchingQuality = false) }
+            mutableState.update { it.copy(loading = true, error = null, errorIsQualitySwitch = false, failedQualityQn = 0, recoveringPlayback = false, switchingQuality = false) }
             runCatchingCancellable { repository.playbackOptions(selected) }
                 .onSuccess { result ->
                     val options = result.options
@@ -1313,9 +1469,11 @@ class MediaViewModel(private val repository: MediaRepositoryApi) : ViewModel() {
                                 loading = false,
                                 selected = state.selected.copy(playbackOptions = options),
                                 error = if (options.isEmpty()) "该视频暂无可播放清晰度" else null,
+                                errorIsQualitySwitch = false,
                             )
                         }
                     }
+                    refreshResumeInfo()
                 }
                 .onFailure { error ->
                     mutableState.update { state ->
@@ -1560,13 +1718,15 @@ class MediaViewModel(private val repository: MediaRepositoryApi) : ViewModel() {
         // playing 重新写成非空 → 用户被强行拽回播放页。这与"BACK 漏拦截"同类:
         // BACK 的效果被异步写默默撤销。同理清掉待续播标记,避免 loadMore 完成后
         // 触发自动续播再次跳回播放页。
-        // 注意:back() **不清 error**——主动 Back 和错误触发 Back 都保留错误信息,
-        // 让用户在详情页/主页上能看到错误原因。
+        // back() 同时清 error:错误提示只在产生它的页面上有意义,返回上一页后不该
+        // 把过期错误带到详情/首页(播放页切档失败的遮罩由 dismissPlaybackError 单独收起)。
         detailsJob?.cancel()
         recoveryJob?.cancel()
+        resumeInfoJob?.cancel()
         playbackSession++
         pendingAutoAdvanceFromId = null
         val before = mutableState.value
+        val wasPlaying = before.playing != null
         AppLog.i("Nav", "back from " + when {
             before.playing != null -> "player -> details"
             before.selected != null -> "details -> home"
@@ -1577,11 +1737,29 @@ class MediaViewModel(private val repository: MediaRepositoryApi) : ViewModel() {
             // recoverPlayback 的退避 delay 中被取消)。BACK 已无在途加载需要等待,
             // 这里顺手把 loading 复位,避免返回详情/首页后卡在"正在加载/重试"提示上。
             when {
-                it.playing != null -> it.copy(playing = null, loading = false, recoveringPlayback = false)
-                it.selected != null -> it.copy(selected = null, loading = false, recoveringPlayback = false)
+                it.playing != null -> it.copy(
+                    playing = null,
+                    loading = false,
+                    recoveringPlayback = false,
+                    switchingQuality = false,
+                    error = null,
+                    errorIsQualitySwitch = false,
+                    failedQualityQn = 0,
+                )
+                it.selected != null -> it.copy(
+                    selected = null,
+                    loading = false,
+                    recoveringPlayback = false,
+                    switchingQuality = false,
+                    error = null,
+                    errorIsQualitySwitch = false,
+                    failedQualityQn = 0,
+                )
                 else -> it
             }
         }
+        // 从播放页回到详情:断点刚被 releasePlayer 写入,重新读取续播信息让「继续播放」提示准确。
+        if (wasPlaying) refreshResumeInfo()
     }
 
     /**
@@ -1590,7 +1768,9 @@ class MediaViewModel(private val repository: MediaRepositoryApi) : ViewModel() {
      */
     fun dismissPlaybackError() {
         playbackRecoveryAttempts = 0
-        mutableState.update { it.copy(error = null) }
+        mutableState.update {
+            it.copy(error = null, errorIsQualitySwitch = false, failedQualityQn = 0)
+        }
     }
 
     private fun loadCategoriesAndSearch(initialSilent: Boolean = false) {

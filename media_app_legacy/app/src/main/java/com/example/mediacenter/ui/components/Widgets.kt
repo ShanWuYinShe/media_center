@@ -6,7 +6,6 @@ import android.text.TextUtils
 import android.util.TypedValue
 import android.view.Gravity
 import android.view.View
-import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.TextView
 import com.example.mediacenter.MainActivity
@@ -83,45 +82,6 @@ internal fun MainActivity.iconPill(
         return row
     }
 
-internal fun MainActivity.circleIconButton(
-        icon: PillIcon,
-        onClick: () -> Unit,
-        onFocusChange: ((Boolean) -> Unit)? = null,
-        contentDescription: String? = null,
-    ): FrameLayout {
-        val button = FrameLayout(this).apply {
-            minimumWidth = dp(54)
-            minimumHeight = dp(54)
-            isFocusable = true
-            isClickable = true
-            setOnClickListener { onClick() }
-            // 纯图标按钮必须给 TalkBack 一个可朗读的名称
-            if (contentDescription != null) this.contentDescription = contentDescription
-        }
-        val iconView = PillIconView(this, icon).apply {
-            setIconColor(Colors.TEXT_PRIMARY)
-        }
-        button.addView(iconView, FrameLayout.LayoutParams(dp(22), dp(22), Gravity.CENTER))
-        val focusedBackground = focusedPillBackground()
-        fun update(focused: Boolean) {
-            // 焦点描边走 focusedPillBackground():stroke 不再被 view 边界裁掉一半。
-            button.background = if (focused) {
-                focusedBackground
-            } else {
-                rounded(Colors.GlassFill, 999, 1, Colors.GlassBorder)
-            }
-            button.elevationCompat(if (focused) dp(8).toFloat() else 0f)
-            button.animate().cancel()
-            button.animate().scaleX(if (focused) 1.08f else 1f).scaleY(if (focused) 1.08f else 1f).setDuration(140).start()
-        }
-        update(false)
-        button.setOnFocusChangeListener { _, focused ->
-            update(focused)
-            onFocusChange?.invoke(focused)
-        }
-        return button
-    }
-
 internal fun MainActivity.primaryPill(
         text: String,
         heightDp: Int,
@@ -158,8 +118,8 @@ internal fun MainActivity.primaryPill(
         val focusedBackground = focusedPillBackground()
         fun update(focused: Boolean) {
             // 与新版一致:主操作常态即 Apple Blue,焦点只增加近白外框/缩放,
-            // 不再用旧版“白底黑字”主按钮。焦点描边走 focusedPillBackground(),
-            // 避免 stroke 画在 view 边界上被裁掉一半(见该函数注释)。
+            // 不再用旧版“白底黑字”主按钮。焦点描边走 focusedPillBackground()
+            // (2dp token,描边完整落在 bounds 内)。
             row.background = if (focused) {
                 focusedBackground
             } else {
@@ -214,15 +174,11 @@ internal fun MainActivity.applyPillFocus(
     private val pillFocusDrawables = java.util.WeakHashMap<View, Array<android.graphics.drawable.Drawable>>()
 
     /**
-     * 焦点态胶囊背景:Apple Blue 填充 + 1.5dp 浅色焦点描边。
-     *
-     * 描边只是"焦点在哪"的提示,10ft 距离下 3dp 全可见描边显得又粗又重(像贴了
-     * 一圈白胶布),1.5dp 细描边 + 填充色变化 + 1.05~1.08 倍放大 + elevation
-     * 阴影已经足够表达焦点,视觉也更干净;roundedVisibleStroke 保证 1.5dp 是
-     * 真实可见厚度(不是被裁一半后的 0.75dp)。
+     * 焦点态胶囊背景:Apple Blue 填充 + 2dp 近白焦点描边(按钮焦点框 token,
+     * 与 normal 的 FocusBorder 2dp 同值;描边完整落在 bounds 内,厚度即真实值)。
      */
     private fun MainActivity.focusedPillBackground(): android.graphics.drawable.Drawable {
-        return roundedVisibleStroke(Colors.APPLE_BLUE, 999, 1.5f, Colors.GLASS_BORDER_FOCUSED)
+        return roundedVisibleStroke(Colors.APPLE_BLUE, 999, 2f, Colors.GLASS_BORDER_FOCUSED)
     }
 
 internal fun MainActivity.applyPillFocus(
@@ -233,7 +189,8 @@ internal fun MainActivity.applyPillFocus(
     ) {
         val states = pillFocusDrawables[view] ?: arrayOf(
             rounded(Colors.GlassFill, 999, 1, Colors.GlassBorder),
-            rounded(Colors.GlassFillStrong, 999, 2, Colors.APPLE_BLUE),
+            // 选中态 = 暗蓝实底(当前分类/选项),弱于焦点态的 Apple Blue + 外框。
+            rounded(Colors.APPLE_BLUE_DARK, 999),
             focusedPillBackground(),
         ).also { pillFocusDrawables[view] = it }
         fun update(focused: Boolean) {
@@ -246,7 +203,7 @@ internal fun MainActivity.applyPillFocus(
             setContentColor(
                 when {
                     focused -> Colors.TEXT_PRIMARY
-                    selected -> Colors.APPLE_BLUE
+                    selected -> Colors.TEXT_PRIMARY
                     else -> Colors.TEXT_SECONDARY
                 },
             )

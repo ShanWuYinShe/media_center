@@ -14,8 +14,9 @@ import okhttp3.Call
 import okhttp3.Callback
 import okhttp3.HttpUrl
 import okhttp3.OkHttpClient
+import okhttp3.MediaType
 import okhttp3.Request
-import okhttp3.Response
+import okhttp3.RequestBody
 import java.io.IOException
 import java.net.ConnectException
 import java.net.SocketTimeoutException
@@ -35,10 +36,10 @@ data class PreferredIpsResponse(
 
 class MediaApi(
     val baseUrl: String,
-    private val client: OkHttpClient = AppHttpClient.newBuilder()
-        .connectTimeout(15, TimeUnit.SECONDS)
-        .readTimeout(15, TimeUnit.SECONDS)
-        .build(),
+    // 客户端按需构建:AppHttpClient.newBuilder() 会等待后台 TLS 初始化(awaitInit),
+    // 构造 MediaApi 本身必须廉价(Application/Activity 主线程都会构造它),真正的等待
+    // 发生在首个请求所在的 IO 线程(见 effectiveClient 的访问点)。
+    private val client: OkHttpClient? = null,
     private val json: Json = Json {
         ignoreUnknownKeys = true
         explicitNulls = false
@@ -47,6 +48,16 @@ class MediaApi(
     private val apiRoot = HttpUrl.parse(baseUrl)
         ?: throw IllegalArgumentException("MEDIA_SERVER_URL must be a valid URL")
     private val baseUrlIncludesApiPrefix = apiRoot.pathSegments().any { it.isNotEmpty() }
+
+    // 统一业务客户端:15s 连接/读超时 + 20s 整体 callTimeout(覆盖 DNS/连接/读完整响应,
+    // 弱网下避免单请求无限期挂起拖住首屏)。
+    private val effectiveClient: OkHttpClient by lazy {
+        client ?: AppHttpClient.newBuilder()
+            .connectTimeout(15, TimeUnit.SECONDS)
+            .readTimeout(15, TimeUnit.SECONDS)
+            .callTimeout(20, TimeUnit.SECONDS)
+            .build()
+    }
 
     // HTTPS 握手失败时的明文降级通道(最后兜底):
     // 主链路已由 Conscrypt 解决(见 AppHttpClient 类注释)——TLS 1.2/1.3 + 现代
@@ -161,6 +172,57 @@ class MediaApi(
         emptyList()
     }
 
+    /**
+     * 目录关键词搜索(GET /search?q=&provider=&page=&pageSize=):服务端在已审核目录内按
+     * 关键词过滤,不在客户端拉多页做二次过滤;非 youtube/bilibili 实时通道的 provider
+     * 的关键词搜索走这里。
+     */
+    suspend fun search(query: String, provider: String, page: Int = 1, pageSize: Int = 18): SearchResponse =
+        get(
+            listOf("search"),
+            query = mapOf(
+                "q" to query,
+                "provider" to provider,
+                "page" to page.toString(),
+                "pageSize" to pageSize.toString(),
+            ),
+        )
+
+    /** 服务端版本(GET /health 的 version 字段):排障时用户可直接报出线上构建版本。 */
+    suspend fun serverVersion(): String? = try {
+        get<ServerHealth>(listOf("health")).version
+    } catch (error: kotlinx.coroutines.CancellationException) {
+        throw error
+    } catch (error: Exception) {
+        AppLog.w("Api", "server version failed: ${error.message}")
+        null
+    }
+
+    /**
+     * 崩溃上报(POST /crash/report):body 为 CrashReporter 落盘的 JSON 原文,字段与服务端
+     * crash_report.go 的 CrashReport 一致。2xx 返回 true;网络失败/非 2xx 返回 false,
+     * 由调用方保留文件下次启动再试。
+     */
+    suspend fun reportCrash(jsonBody: String): Boolean {
+        val request = buildRequest(apiRoot, listOf("crash", "report"), emptyMap(), emptyMap())
+            .newBuilder()
+            .post(RequestBody.create(MediaType.parse("application/json; charset=utf-8"), jsonBody))
+            .build()
+        val call = withContext(Dispatchers.IO) { effectiveClient.newCall(request) }
+        return suspendCancellableCoroutine { continuation ->
+            continuation.invokeOnCancellation { call.cancel() }
+            call.enqueue(object : Callback {
+                override fun onFailure(call: Call, error: IOException) {
+                    if (continuation.isActive) continuation.resume(false)
+                }
+
+                override fun onResponse(call: Call, response: Response) {
+                    val ok = response.use { it.isSuccessful }
+                    if (continuation.isActive) continuation.resume(ok)
+                }
+            })
+        }
+    }
     private suspend inline fun <reified T> get(
         pathSegments: List<String>,
         query: Map<String, String> = emptyMap(),
@@ -253,34 +315,40 @@ class MediaApi(
             emptyMap()
         }
 
-    private suspend fun execute(request: Request, useHttp: Boolean = false): String = suspendCancellableCoroutine { continuation ->
-        val call = (if (useHttp) httpClient ?: client else client).newCall(request)
-        continuation.invokeOnCancellation { call.cancel() }
-        call.enqueue(object : Callback {
-            override fun onFailure(call: Call, error: IOException) {
-                if (continuation.isActive) {
-                    continuation.resumeWithException(error)
-                }
-            }
-
-            override fun onResponse(call: Call, response: Response) {
-                try {
-                    response.use {
-                        val body = it.body()?.string() ?: throw IOException("响应体为空")
-                        if (!it.isSuccessful) {
-                            throw apiException(it.code(), body)
-                        }
-                        if (continuation.isActive) {
-                            continuation.resume(body)
-                        }
-                    }
-                } catch (error: Throwable) {
+    private suspend fun execute(request: Request, useHttp: Boolean = false): String {
+        // 首次访问客户端会等待后台 TLS 初始化(AppHttpClient.awaitInit),放到 IO 线程,
+        // 不阻塞调用方所在的主线程;请求本身仍是异步 enqueue。
+        val call = withContext(Dispatchers.IO) {
+            (if (useHttp) httpClient ?: effectiveClient else effectiveClient).newCall(request)
+        }
+        return suspendCancellableCoroutine { continuation ->
+            continuation.invokeOnCancellation { call.cancel() }
+            call.enqueue(object : Callback {
+                override fun onFailure(call: Call, error: IOException) {
                     if (continuation.isActive) {
                         continuation.resumeWithException(error)
                     }
                 }
-            }
-        })
+
+                override fun onResponse(call: Call, response: Response) {
+                    try {
+                        response.use {
+                            val body = it.body()?.string() ?: throw IOException("响应体为空")
+                            if (!it.isSuccessful) {
+                                throw apiException(it.code(), body)
+                            }
+                            if (continuation.isActive) {
+                                continuation.resume(body)
+                            }
+                        }
+                    } catch (error: Throwable) {
+                        if (continuation.isActive) {
+                            continuation.resumeWithException(error)
+                        }
+                    }
+                }
+            })
+        }
     }
 
     private suspend fun getOptionalBody(
@@ -305,32 +373,37 @@ class MediaApi(
         }
     }
 
-    private suspend fun requestBody(request: Request, useHttp: Boolean): String? = suspendCancellableCoroutine { continuation ->
-        val call = (if (useHttp) httpClient ?: client else client).newCall(request)
-        continuation.invokeOnCancellation { call.cancel() }
-        call.enqueue(object : Callback {
-            override fun onFailure(call: Call, error: IOException) {
-                if (continuation.isActive) continuation.resumeWithException(error)
-            }
-
-            override fun onResponse(call: Call, response: Response) {
-                try {
-                    response.use {
-                        if (it.code() == 204) {
-                            if (continuation.isActive) continuation.resume(null)
-                            return
-                        }
-                        val body = it.body()?.string() ?: throw IOException("响应体为空")
-                        if (!it.isSuccessful) {
-                            throw apiException(it.code(), body)
-                        }
-                        if (continuation.isActive) continuation.resume(body)
-                    }
-                } catch (error: Throwable) {
+    private suspend fun requestBody(request: Request, useHttp: Boolean): String? {
+        // 同 execute():客户端首次构建可能等待 TLS 初始化,放在 IO 线程。
+        val call = withContext(Dispatchers.IO) {
+            (if (useHttp) httpClient ?: effectiveClient else effectiveClient).newCall(request)
+        }
+        return suspendCancellableCoroutine { continuation ->
+            continuation.invokeOnCancellation { call.cancel() }
+            call.enqueue(object : Callback {
+                override fun onFailure(call: Call, error: IOException) {
                     if (continuation.isActive) continuation.resumeWithException(error)
                 }
-            }
-        })
+
+                override fun onResponse(call: Call, response: Response) {
+                    try {
+                        response.use {
+                            if (it.code() == 204) {
+                                if (continuation.isActive) continuation.resume(null)
+                                return
+                            }
+                            val body = it.body()?.string() ?: throw IOException("响应体为空")
+                            if (!it.isSuccessful) {
+                                throw apiException(it.code(), body)
+                            }
+                            if (continuation.isActive) continuation.resume(body)
+                        }
+                    } catch (error: Throwable) {
+                        if (continuation.isActive) continuation.resumeWithException(error)
+                    }
+                }
+            })
+        }
     }
 
     private fun apiException(statusCode: Int, body: String): ApiException {
@@ -477,6 +550,12 @@ class ApiException(
 
 internal val Throwable.isNoPlayableStream: Boolean
     get() = this is ApiException && errorCode == "NO_PLAYABLE_STREAM"
+
+// /health 响应只取 version 字段(其余缓存/熔断统计由服务端运维查看,客户端不消费)。
+@Serializable
+private data class ServerHealth(
+    val version: String? = null,
+)
 
 @Serializable
 private data class ApiErrorEnvelope(

@@ -4,7 +4,7 @@ import android.graphics.Color
 import android.content.res.ColorStateList
 import android.graphics.drawable.GradientDrawable
 import android.os.Build
-import androidx.core.content.edit
+import android.os.SystemClock
 import android.view.Gravity
 import android.view.KeyEvent
 import android.view.View
@@ -28,13 +28,12 @@ import com.google.android.exoplayer2.ui.AspectRatioFrameLayout
 import com.google.android.exoplayer2.upstream.DefaultHttpDataSource
 import com.google.android.exoplayer2.video.VideoSize
 import com.example.mediacenter.MainActivity
-import com.example.mediacenter.R
 import com.example.mediacenter.log.AppLog
 import com.example.mediacenter.ui.config.containsHeader
 import com.example.mediacenter.data.PlaybackOption
+import com.example.mediacenter.data.PlaybackPositionStore
 import com.example.mediacenter.data.VideoSummary
 import com.example.mediacenter.data.WatchEntry
-import com.example.mediacenter.data.WatchHistory
 import com.example.mediacenter.ui.MediaUiState
 import com.example.mediacenter.ui.TvNavigationPolicy
 import com.example.mediacenter.ui.setContent
@@ -44,7 +43,6 @@ import com.example.mediacenter.ui.components.dp
 import com.example.mediacenter.ui.components.elevationCompat
 import com.example.mediacenter.ui.components.formatTime
 import com.example.mediacenter.ui.components.letterSpacingCompat
-import com.example.mediacenter.ui.components.linearWrap
 import com.example.mediacenter.ui.components.withEndMargin
 import com.example.mediacenter.ui.components.withTopMargin
 import com.example.mediacenter.ui.components.frameMatch
@@ -107,7 +105,8 @@ internal fun MainActivity.renderPlayer(state: MediaUiState) {
                 durationSeconds = currentVideo.durationSeconds ?: 0L,
                 page = page,
             )
-            WatchHistory.upsert(this, entry)
+            // SP/JSON 写入放 IO 线程(ViewModel.trackWatchProgress),不在渲染主线程做磁盘 IO。
+            viewModel.trackWatchProgress(entry)
         }
         AppLog.i(
             "Player",
@@ -205,9 +204,11 @@ internal fun MainActivity.renderPlayer(state: MediaUiState) {
                             Player.STATE_ENDED -> {
                                 AppLog.i("Player", "stream ${stream.id} ENDED -> playNext")
                                 cancelPlaybackStabilityReset()
-                                // 播放完成，清除保存的位置。
-                                val key = playbackPosKey()
-                                if (key.isNotEmpty()) prefs().edit { remove(key) }
+                                // 本集播放完成:清掉该视频(含所有分P)的断点,下次进入不再从片尾续播。
+                                // PlaybackPositionStore 是唯一事实源,按 videoId 整体移除。
+                                state.playingVideo?.let { video ->
+                                    PlaybackPositionStore.remove(this@MainActivity, video.id)
+                                }
                                 viewModel.playNext()
                             }
                             Player.STATE_BUFFERING -> {
@@ -365,7 +366,8 @@ internal fun MainActivity.renderPlayer(state: MediaUiState) {
         }
 
         fun performSeek(forward: Boolean) {
-            val now = System.currentTimeMillis()
+            // 只用于连续快进的窗口判断(时间差),用 elapsedRealtime 不受系统改时间影响。
+            val now = SystemClock.elapsedRealtime()
             val currentPos = nextPlayer.currentPosition.coerceAtLeast(0L)
             val duration = nextPlayer.duration.coerceAtLeast(0L)
             val result = SeekStepCalculator.calculateStep(
@@ -400,12 +402,14 @@ internal fun MainActivity.renderPlayer(state: MediaUiState) {
             seekHudWrap.postDelayed(hideSeekHud, SeekStepCalculator.SEEK_HUD_TIMEOUT_MS)
         }
 
-        // OK 键:短按播放/暂停,长按(约 0.5 秒)打开播放设置 —— 方向键已被
+        // OK 键:短按播放/暂停,长按(550ms,与 normal 同值)打开播放设置 —— 方向键已被
         // 快退/快进、上下集占满；MENU 键在部分 Android TV 上会被系统拦截去开
         // 通知/设置，长按 OK 是所有遥控器都具备的可靠入口。
-        val longPressMs = 450L
+        val longPressMs = 550L
         var centerDownTime = 0L
         var centerConsumedByLong = false
+        // 上次切集时刻(ElapsedRealtime,不受系统改时间影响),供 ↑/↓ 与 MEDIA_PREVIOUS/NEXT 节流。
+        var lastEpisodeSwitchMs = 0L
         fun isCenterKey(keyCode: Int): Boolean =
             keyCode == KeyEvent.KEYCODE_DPAD_CENTER || keyCode == KeyEvent.KEYCODE_ENTER
 
@@ -413,6 +417,7 @@ internal fun MainActivity.renderPlayer(state: MediaUiState) {
             setBackgroundColor(Color.BLACK)
             isFocusable = true
             isFocusableInTouchMode = true
+            contentDescription = "播放页：${state.playingVideo?.title ?: state.selected?.title ?: "正在播放"}"
             setOnKeyListener { _, keyCode, event ->
                 // 只记首次按下(ACTION_DOWN + repeatCount=0):长按会以几十 Hz 重复
                 // 派发 ACTION_DOWN,全记会在日志里刷屏,淹没真正的现场。
@@ -442,6 +447,11 @@ internal fun MainActivity.renderPlayer(state: MediaUiState) {
                 // 控制层可见时先收起,已收起时直接退出播放。
                 if (keyCode == KeyEvent.KEYCODE_ESCAPE) {
                     if (event.repeatCount == 0) {
+                        // 与系统 BACK 同契约:切档失败遮罩盖在仍在播的画面上,先收起遮罩保留播放。
+                        if (currentState.error != null && playerErrorOverlay != null) {
+                            viewModel.dismissPlaybackError()
+                            return@setOnKeyListener true
+                        }
                         val errorShowing = playerErrorOverlay?.visibility == View.VISIBLE ||
                             playerRetryOverlay?.visibility == View.VISIBLE
                         val decision = TvNavigationPolicy.evaluatePlayerBack(
@@ -472,6 +482,15 @@ internal fun MainActivity.renderPlayer(state: MediaUiState) {
                     }
                     return@setOnKeyListener true
                 }
+                // 切集节流(700ms,与 normal 同值):↑/↓ 与 MEDIA_PREVIOUS/NEXT 共用同一个时间戳,
+                // 长按连发(repeatCount>0)与短时间内的重复按下都不连续切集。
+                fun switchEpisodeThrottled(forward: Boolean) {
+                    val now = SystemClock.elapsedRealtime()
+                    if (event.repeatCount != 0 || now - lastEpisodeSwitchMs < 700L) return
+                    lastEpisodeSwitchMs = now
+                    if (forward) viewModel.playNext() else viewModel.playPrevious()
+                    showOverlay()
+                }
                 when (keyCode) {
                     KeyEvent.KEYCODE_SPACE,
                     KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE,
@@ -495,30 +514,21 @@ internal fun MainActivity.renderPlayer(state: MediaUiState) {
                         performSeek(forward = true)
                         true
                     }
-                    // MEDIA_PREVIOUS/NEXT:专用键,直通。
+                    // MEDIA_PREVIOUS/NEXT 与 ↑/↓:同一 700ms 节流,长按连发不连续切集。
                     KeyEvent.KEYCODE_MEDIA_PREVIOUS -> {
-                        viewModel.playPrevious()
-                        showOverlay()
+                        switchEpisodeThrottled(forward = false)
                         true
                     }
                     KeyEvent.KEYCODE_MEDIA_NEXT -> {
-                        viewModel.playNext()
-                        showOverlay()
+                        switchEpisodeThrottled(forward = true)
                         true
                     }
-                    // 上下键直接切上一/下一集；长按连发不连续切，避免误按跳多集。
                     KeyEvent.KEYCODE_DPAD_UP -> {
-                        if (event.repeatCount == 0) {
-                            viewModel.playPrevious()
-                            showOverlay()
-                        }
+                        switchEpisodeThrottled(forward = false)
                         true
                     }
                     KeyEvent.KEYCODE_DPAD_DOWN -> {
-                        if (event.repeatCount == 0) {
-                            viewModel.playNext()
-                            showOverlay()
-                        }
+                        switchEpisodeThrottled(forward = true)
                         true
                     }
                     // MENU/INFO 仅作兼容兜底；部分 TV 会把它拦截成系统通知/设置。
@@ -556,11 +566,11 @@ internal fun MainActivity.renderPlayer(state: MediaUiState) {
             }
             visibility = if (nextPlayer.playbackState == Player.STATE_BUFFERING) View.VISIBLE else View.GONE
         }
-        // 缓冲转圈上移 72dp:中央 96dp 播放/暂停圆盘与它同心叠加,且圆盘后添加、
-        // 画在上层,缓冲前 ~1s 会把转圈整个盖住(看起来像没有缓冲提示)。
+        // 缓冲转圈位于画面正中央:缓冲态隐藏中央 ❚❚ 圆盘(见 updateCenterGlyph),
+        // 两者不再叠加,转圈不会再被圆盘盖住。
         screen.addView(
             bufferingSpinner,
-            FrameLayout.LayoutParams(dp(56), dp(56), Gravity.CENTER).apply { bottomMargin = dp(72) },
+            FrameLayout.LayoutParams(dp(56), dp(56), Gravity.CENTER),
         )
         // 中央播放状态：暂停时常驻 ▶，播放时短暂显示 ❚❚ 后淡出。
         val centerGlyph = PlayPauseGlyphView(this)
@@ -573,15 +583,27 @@ internal fun MainActivity.renderPlayer(state: MediaUiState) {
         screen.addView(centerGlyphWrap, FrameLayout.LayoutParams(dp(96), dp(96), Gravity.CENTER))
         screen.addView(seekHudWrap, FrameLayout.LayoutParams(wrap(), wrap(), Gravity.CENTER))
         fun updateCenterGlyph() {
+            // 缓冲态不显示 ❚❚:只留转圈表达"正在缓冲"(与 normal 一致),避免两个状态图标叠加。
+            val buffering = nextPlayer.playbackState == Player.STATE_BUFFERING
             val playing = nextPlayer.playWhenReady &&
                 nextPlayer.playbackState != Player.STATE_ENDED &&
-                nextPlayer.playbackState != Player.STATE_IDLE
+                nextPlayer.playbackState != Player.STATE_IDLE &&
+                !buffering
             centerGlyph.setPlaying(playing)
+            // 无障碍:中央状态图标随状态给 TalkBack 可朗读文案(播放中/已暂停/缓冲中)。
+            centerGlyphWrap.contentDescription = when {
+                buffering -> "缓冲中"
+                playing -> "播放中"
+                else -> "已暂停"
+            }
             centerGlyphWrap.animate().cancel()
             centerGlyphWrap.visibility = View.VISIBLE
             if (playing) {
+                // 恢复播放时 ❚❚ 显示 800ms 后淡出(与 normal 同值),不长期遮挡画面。
                 centerGlyphWrap.alpha = 1f
-                centerGlyphWrap.animate().alpha(0f).setStartDelay(700).setDuration(300).start()
+                centerGlyphWrap.animate().alpha(0f).setStartDelay(800).setDuration(300).start()
+            } else if (buffering) {
+                centerGlyphWrap.visibility = View.GONE
             } else {
                 centerGlyphWrap.alpha = 1f
             }
@@ -650,7 +672,7 @@ internal fun MainActivity.playerOverlay(stream: PlaybackOption, player: ExoPlaye
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER_VERTICAL
             addView(
-                label(videoTitle, 30f, Colors.TEXT_PRIMARY, bold = true, maxLines = 1).apply {
+                label(videoTitle, 32f, Colors.TEXT_PRIMARY, bold = true, maxLines = 1).apply {
                     letterSpacingCompat(-0.01f)
                 },
                 linearMatch(),
@@ -665,7 +687,7 @@ internal fun MainActivity.playerOverlay(stream: PlaybackOption, player: ExoPlaye
             }.joinToString(" · ")
             if (meta.isNotBlank()) {
                 addView(
-                    label(meta, 20f, Colors.TEXT_SECONDARY, maxLines = 1),
+                    label(meta, 22f, Colors.TEXT_SECONDARY, maxLines = 1),
                     LinearLayout.LayoutParams(match(), wrap()).withTopMargin(dp(6)),
                 )
             }
@@ -722,13 +744,15 @@ internal fun MainActivity.playerOverlay(stream: PlaybackOption, player: ExoPlaye
         }
         val progressTrack = FrameLayout(this).apply {
             background = rounded(Color.argb(38, 255, 255, 255), 999)
+            // 无障碍:只读进度条给 TalkBack 可朗读的「播放进度 x / y」(随 updateProgress 刷新)。
+            contentDescription = "播放进度 0:00 / 0:00"
             clipChildren = false
             addView(bufferedFill, FrameLayout.LayoutParams(match(), dp(8), Gravity.START or Gravity.CENTER_VERTICAL))
             addView(progressFill, FrameLayout.LayoutParams(match(), dp(8), Gravity.START or Gravity.CENTER_VERTICAL))
             addView(progressKnob, FrameLayout.LayoutParams(dp(16), dp(16), Gravity.START or Gravity.CENTER_VERTICAL))
         }
-        val timeCurrent = label("0:00", 18f, Colors.TEXT_PRIMARY, bold = true, maxLines = 1)
-        val timeTotal = label("0:00", 18f, Colors.TEXT_SECONDARY, maxLines = 1)
+        val timeCurrent = label("0:00", 19f, Colors.TEXT_PRIMARY, bold = true, maxLines = 1)
+        val timeTotal = label("0:00", 19f, Colors.TEXT_SECONDARY, maxLines = 1)
         val scrubberRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -738,9 +762,21 @@ internal fun MainActivity.playerOverlay(stream: PlaybackOption, player: ExoPlaye
         }
         bottom.addView(scrubberRow, LinearLayout.LayoutParams(match(), wrap()).withTopMargin(dp(24)))
 
+        // 键位提示与 ViewModel.playNext/playPrevious 同口径:多P按页判断;单P视频 ↑/↓
+        // 在列表内切换上/下一个视频,按 items 索引判断 hasPrevious/hasNext(末项且可续页时仍有 ↓)。
         val hasPages = pages != null && pages.totalPages > 1
-        val hasPrevious = if (hasPages) (pages?.currentPage ?: 0) > 0 else false
-        val hasNext = if (hasPages) (pages?.currentPage ?: 0) < (pages?.totalPages ?: 0) - 1 else false
+        val playingId = state.playingVideo?.id
+        val itemIndex = state.items.indexOfFirst { it.id == playingId }
+        val hasPrevious = if (hasPages) {
+            (pages?.currentPage ?: 0) > 0
+        } else {
+            itemIndex > 0
+        }
+        val hasNext = if (hasPages) {
+            (pages?.currentPage ?: 0) < (pages?.totalPages ?: 0) - 1
+        } else {
+            itemIndex >= 0 && (itemIndex < state.items.lastIndex || state.canLoadMore)
+        }
         val hintParts = mutableListOf("← 快退10秒", "→ 快进10秒")
         if (hasPrevious) hintParts.add("↑ 上一集")
         if (hasNext) hintParts.add("↓ 下一集")
@@ -780,8 +816,11 @@ internal fun MainActivity.playerOverlay(stream: PlaybackOption, player: ExoPlaye
             // (当前靠 progressTrack.clipChildren=false 兜住,不应依赖这一点)。
             val maxKnobX = (trackWidth - dp(16)).coerceAtLeast(0).toFloat()
             progressKnob.translationX = (filledWidth - dp(16) / 2f).coerceIn(0f, maxKnobX)
-            timeCurrent.setTextIfChanged(formatTime(position))
-            timeTotal.setTextIfChanged(formatTime(duration))
+            val currentText = formatTime(position)
+            val totalText = formatTime(duration)
+            timeCurrent.setTextIfChanged(currentText)
+            timeTotal.setTextIfChanged(totalText)
+            progressTrack.contentDescription = "播放进度 $currentText / $totalText"
         }
         val progressTick = object : Runnable {
             override fun run() {

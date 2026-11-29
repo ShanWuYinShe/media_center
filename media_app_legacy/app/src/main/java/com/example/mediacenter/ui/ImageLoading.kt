@@ -27,6 +27,7 @@ import kotlinx.coroutines.withContext
 import kotlin.coroutines.coroutineContext
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
+import kotlin.math.min
 import okhttp3.Call
 import okhttp3.Callback
 import okhttp3.Request
@@ -43,11 +44,15 @@ internal fun MainActivity.loadImage(
     ) {
         val imageUrl = url?.takeIf { it.isNotBlank() }
         image.cancelThumbnailLoad()
+        // 目标尺寸参与缓存键:同一张图按卡片/详情不同尺寸分别缓存,解码结果精确到目标大小。
+        val targetW = maxWidthPx.coerceAtLeast(dp(160))
+        val targetH = maxHeightPx.coerceAtLeast(dp(120))
+        val cacheKey = "$imageUrl@${targetW}x${targetH}"
         image.tag = imageUrl
         image.setThumbnailBitmap(null)
         setPlaceholderVisible(placeholder, true)
         if (imageUrl == null) return
-        ImageMemoryCache.get(imageUrl)?.let {
+        ImageMemoryCache.get(cacheKey)?.let {
             image.setThumbnailBitmap(it)
             setPlaceholderVisible(placeholder, false)
             return
@@ -65,12 +70,12 @@ internal fun MainActivity.loadImage(
                     fetchBitmap(
                         url = imageUrl,
                         headers = headers,
-                        maxWidthPx = maxWidthPx.coerceAtLeast(dp(160)),
-                        maxHeightPx = maxHeightPx.coerceAtLeast(dp(120)),
+                        maxWidthPx = targetW,
+                        maxHeightPx = targetH,
                     )
                 }
                 if (bitmap != null) {
-                    ImageMemoryCache.put(imageUrl, bitmap)
+                    ImageMemoryCache.put(cacheKey, bitmap)
                 } else {
                     Log.w("MediaCenterImage", "Unable to load thumbnail for $title")
                 }
@@ -196,23 +201,25 @@ internal suspend fun MainActivity.fetchThumbnailBytesWithRetry(
     }
 
 internal suspend fun MainActivity.fetchThumbnailBytes(
-        url: String,
-        headers: Map<String, String>,
-    ): ByteArray = suspendCancellableCoroutine { continuation ->
-        val requestBuilder = Request.Builder()
-            .url(url)
-            .get()
-        if (!headers.containsHeader("Accept")) {
-            requestBuilder.header("Accept", "image/*,*/*;q=0.8")
-        }
-        if (!headers.containsHeader("User-Agent")) {
-            requestBuilder.header("User-Agent", PlaybackUserAgent)
-        }
-        headers.forEach { (name, value) ->
-            requestBuilder.header(name, value)
-        }
-        val request = requestBuilder.build()
-        val call = ThumbnailHttpClient.newCall(request)
+    url: String,
+    headers: Map<String, String>,
+): ByteArray {
+    val requestBuilder = Request.Builder()
+        .url(url)
+        .get()
+    if (!headers.containsHeader("Accept")) {
+        requestBuilder.header("Accept", "image/*,*/*;q=0.8")
+    }
+    if (!headers.containsHeader("User-Agent")) {
+        requestBuilder.header("User-Agent", PlaybackUserAgent)
+    }
+    headers.forEach { (name, value) ->
+        requestBuilder.header(name, value)
+    }
+    // ThumbnailHttpClient 首次访问会构建 OkHttp 客户端(等待后台 TLS 初始化),放到 IO 线程;
+    // 首页快照冷启动时首屏缩略图加载发生在主线程协程里,不能在那里等。
+    val call = withContext(Dispatchers.IO) { ThumbnailHttpClient.newCall(requestBuilder.build()) }
+    return suspendCancellableCoroutine { continuation ->
         continuation.invokeOnCancellation { call.cancel() }
         call.enqueue(object : Callback {
             override fun onFailure(call: Call, e: IOException) {
@@ -239,55 +246,72 @@ internal suspend fun MainActivity.fetchThumbnailBytes(
             }
         })
     }
+}
 
 internal fun Response.readBoundedThumbnailBytes(): ByteArray {
-        return use { response ->
-            if (!response.isSuccessful) {
-                throw ThumbnailHttpException(response.code())
-            }
-            val body = response.body() ?: throw IOException("Thumbnail response body is empty")
-            val contentLength = body.contentLength()
-            if (contentLength > MaxThumbnailBytes) {
-                throw IOException("Thumbnail exceeds $MaxThumbnailBytes bytes")
-            }
-            body.byteStream().use { input ->
-                val output = ByteArrayOutputStream()
-                val buffer = ByteArray(8 * 1024)
-                var totalBytes = 0
-                while (true) {
-                    val read = input.read(buffer)
-                    if (read < 0) break
-                    totalBytes += read
-                    if (totalBytes > MaxThumbnailBytes) {
-                        throw IOException("Thumbnail exceeds $MaxThumbnailBytes bytes")
-                    }
-                    output.write(buffer, 0, read)
+    return use { response ->
+        if (!response.isSuccessful) {
+            throw ThumbnailHttpException(response.code())
+        }
+        val body = response.body() ?: throw IOException("Thumbnail response body is empty")
+        val contentLength = body.contentLength()
+        if (contentLength > MaxThumbnailBytes) {
+            throw IOException("Thumbnail exceeds $MaxThumbnailBytes bytes")
+        }
+        body.byteStream().use { input ->
+            val output = ByteArrayOutputStream()
+            val buffer = ByteArray(8 * 1024)
+            var totalBytes = 0
+            while (true) {
+                val read = input.read(buffer)
+                if (read < 0) break
+                totalBytes += read
+                if (totalBytes > MaxThumbnailBytes) {
+                    throw IOException("Thumbnail exceeds $MaxThumbnailBytes bytes")
                 }
-                output.toByteArray()
+                output.write(buffer, 0, read)
             }
+            output.toByteArray()
         }
     }
+}
 
+/**
+ * 解码到不超过目标尺寸:inSampleSize 只能按 2 的幂降采样,结果仍可能比目标大最多 2 倍;
+ * 再用 createScaledBitmap 缩到精确尺寸,避免卡片里常驻一张 2 倍大的位图(老盒子内存)。
+ */
 internal fun decodeSampledBitmap(bytes: ByteArray, maxWidthPx: Int, maxHeightPx: Int): Bitmap? {
-        val bounds = BitmapFactory.Options().apply {
-            inJustDecodeBounds = true
-        }
-        BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
-        if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
-        val sampleSize = bitmapSampleSize(bounds.outWidth, bounds.outHeight, maxWidthPx, maxHeightPx)
-        val decodeOptions = BitmapFactory.Options().apply {
-            inSampleSize = sampleSize
-            inPreferredConfig = Bitmap.Config.RGB_565
-        }
-        return BitmapFactory.decodeByteArray(bytes, 0, bytes.size, decodeOptions)
+    val bounds = BitmapFactory.Options().apply {
+        inJustDecodeBounds = true
     }
+    BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+    if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
+    val sampleSize = bitmapSampleSize(bounds.outWidth, bounds.outHeight, maxWidthPx, maxHeightPx)
+    val decodeOptions = BitmapFactory.Options().apply {
+        inSampleSize = sampleSize
+        inPreferredConfig = Bitmap.Config.RGB_565
+    }
+    val decoded = BitmapFactory.decodeByteArray(bytes, 0, bytes.size, decodeOptions) ?: return null
+    val targetWidth = maxWidthPx.coerceAtLeast(1)
+    val targetHeight = maxHeightPx.coerceAtLeast(1)
+    if (decoded.width <= targetWidth && decoded.height <= targetHeight) return decoded
+    val scale = min(targetWidth.toFloat() / decoded.width, targetHeight.toFloat() / decoded.height)
+    val scaled = Bitmap.createScaledBitmap(
+        decoded,
+        (decoded.width * scale).toInt().coerceAtLeast(1),
+        (decoded.height * scale).toInt().coerceAtLeast(1),
+        true,
+    )
+    if (scaled !== decoded) decoded.recycle()
+    return scaled
+}
 
 internal fun bitmapSampleSize(width: Int, height: Int, maxWidthPx: Int, maxHeightPx: Int): Int {
-        var sampleSize = 1
-        val targetWidth = maxWidthPx.coerceAtLeast(1)
-        val targetHeight = maxHeightPx.coerceAtLeast(1)
-        while (height / (sampleSize * 2) >= targetHeight && width / (sampleSize * 2) >= targetWidth) {
-            sampleSize *= 2
-        }
-        return sampleSize
+    var sampleSize = 1
+    val targetWidth = maxWidthPx.coerceAtLeast(1)
+    val targetHeight = maxHeightPx.coerceAtLeast(1)
+    while (height / (sampleSize * 2) >= targetHeight && width / (sampleSize * 2) >= targetWidth) {
+        sampleSize *= 2
     }
+    return sampleSize
+}

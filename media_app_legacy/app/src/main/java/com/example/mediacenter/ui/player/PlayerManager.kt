@@ -1,7 +1,5 @@
 package com.example.mediacenter.ui.player
 
-import android.content.Context
-import androidx.core.content.edit
 import android.view.WindowManager
 import android.widget.FrameLayout
 import android.view.Gravity
@@ -22,19 +20,16 @@ internal fun MainActivity.releasePlayer() {
         if (pos > 0L) savePlaybackPosition(pos)
         player = null
         currentPlayerUrl = null
-        currentPlayerOptionId = null
         playerSurface = null
         playerScreen = null
         hidePlayerControlsAction = null
-        orientationIndicator = null
         window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
     }
 
-    // 播放进度持久化，方便下次续播。
-internal fun MainActivity.prefs() = getSharedPreferences("playback", Context.MODE_PRIVATE)
-
-internal fun MainActivity.playbackPosKey() = currentPlayerOptionId?.let { "pos_$it" } ?: ""
-
+    // 播放进度持久化，方便下次续播。断点只写 PlaybackPositionStore(按 videoId#page
+    // 组合的 storageKey),旧的 playback/pos_<optionId> 键不再写入——它按 option id 存,
+    // 切清晰度后 id 变化读不到,而「从头播放」清理时 option id 又已为 null,导致
+    // 删不干净、仍从旧位置续播。
 internal fun MainActivity.savePlaybackPosition(pos: Long) {
         val videoId = currentState.playingVideo?.id ?: currentState.selected?.id
         val pages = currentState.currentPages
@@ -54,42 +49,33 @@ internal fun MainActivity.savePlaybackPosition(pos: Long) {
                 page,
             )
         }
-        val key = playbackPosKey()
-        if (key.isNotEmpty()) {
-            prefs().edit { putLong(key, pos) }
-            AppLog.i("Player", "saved position $pos for $key")
-        }
+        AppLog.i("Player", "saved position $pos for video=$videoId page=$page")
     }
 
-internal fun MainActivity.loadPlaybackPositionFor(videoId: String, page: Int = 0): Long {
-    val storageKey = playbackStorageKey(videoId, page)
-    val stored = PlaybackPositionStore.resumePosition(this, storageKey)
-    if (stored >= 30_000L) return stored
-    if (page == 0) {
-        val saved = prefs().getLong("pos_$videoId", 0L)
-        if (saved >= 30_000L) return saved
-        val entry = WatchHistory.entries(this).firstOrNull { it.videoId == videoId }
-        if (entry != null && entry.page == 0) {
-            val entryPos = entry.positionSeconds * 1000L
-            if (entryPos >= 30_000L) return entryPos
-        }
-    }
-    return 0L
-}
+    /**
+     * 读取断点:PlaybackPositionStore 是唯一事实源。
+     * durationMs > 0 时让「距结尾不足 15s 视为看完」(TAIL_IGNORE)生效,看完的
+     * 视频不再从片尾续播。
+     */
+    internal fun MainActivity.loadPlaybackPositionFor(
+        videoId: String,
+        page: Int = 0,
+        durationMs: Long = 0L,
+    ): Long =
+        PlaybackPositionStore.resumePosition(this, playbackStorageKey(videoId, page), durationMs)
 
-internal fun MainActivity.loadPlaybackPosition(): Long {
+    internal fun MainActivity.loadPlaybackPosition(): Long {
         val videoId = currentState.playingVideo?.id ?: currentState.selected?.id
         val page = currentState.currentPages?.currentPage ?: 0
         if (!videoId.isNullOrBlank()) {
-            val pos = loadPlaybackPositionFor(videoId, page)
+            // 多P按当前页时长判断是否看完,单P回退到详情时长
+            val durationMs = (currentState.currentPages?.currentPageDurationSeconds
+                ?: currentState.selected?.durationSeconds ?: 0L) * 1000L
+            val pos = loadPlaybackPositionFor(videoId, page, durationMs)
             if (pos > 0L) return pos
         }
-        val key = playbackPosKey()
-        val saved = if (key.isNotEmpty()) prefs().getLong(key, 0L) else 0L
-        if (saved > 0L) return saved
         return 0L
     }
-
 internal fun MainActivity.applyPlayerVideoRotation() {
         val surface = playerSurface?.playerView
         val parent = surface?.parent as? FrameLayout
@@ -114,7 +100,6 @@ internal fun MainActivity.applyPlayerVideoRotation() {
                 surface.rotation = playerVideoRotationDegrees.toFloat()
             }
         }
-        updateOrientationIndicator()
     }
 
     // 用户用长按 OK / MENU 在旋转角度间切换;标记为手动选择,后续不再被自动检测覆盖。
@@ -142,13 +127,7 @@ internal fun MainActivity.autoDetectPlayerVideoRotation(videoSize: VideoSize) {
         if (detectedRotation != playerVideoRotationDegrees) {
             playerVideoRotationDegrees = detectedRotation
             applyPlayerVideoRotation()
-        } else {
-            updateOrientationIndicator()
         }
-    }
-
-internal fun MainActivity.updateOrientationIndicator() {
-        orientationIndicator?.setTextIfChanged("画面 · ${videoRotationLabel()}")
     }
 
 internal fun MainActivity.nextManualVideoRotation(currentDegrees: Int): Int {
@@ -166,20 +145,6 @@ internal fun MainActivity.normalizeVideoRotation(degrees: Int): Int {
             90, 180, 270 -> normalized
             else -> 0
         }
-    }
-
-internal fun MainActivity.videoRotationLabel(): String {
-        return when (normalizeVideoRotation(playerVideoRotationDegrees)) {
-            90 -> "右转 90°"
-            180 -> "旋转 180°"
-            270 -> "左转 90°"
-            else -> "原始"
-        }
-    }
-
-    // 离开播放页时清空播放页专用的旋转 UI 引用;浏览/详情始终维持 TV 默认横屏布局。
-internal fun MainActivity.resetPlayerOrientationToDefault() {
-        orientationIndicator = null
     }
 
     // STATE_READY 后启动稳定计时:延迟 [PlaybackStabilityResetMs] 后,若仍在顺畅播放

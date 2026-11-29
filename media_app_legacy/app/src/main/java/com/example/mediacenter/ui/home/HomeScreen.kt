@@ -12,13 +12,12 @@ import android.view.inputmethod.EditorInfo
 import android.util.TypedValue
 import com.example.mediacenter.MainActivity
 import com.example.mediacenter.data.ContentCategory
-import com.example.mediacenter.data.SearchHistory
 import com.example.mediacenter.data.VideoSummary
 import com.example.mediacenter.ui.MediaUiState
-import com.example.mediacenter.ui.exitSearchMode
-import com.example.mediacenter.ui.homeCategoryKey
+import com.example.mediacenter.ui.closeSearchPanel
 import com.example.mediacenter.ui.homeDefaultCategoryTarget
 import com.example.mediacenter.ui.homeFocusTargetFor
+import com.example.mediacenter.ui.openSettings
 import com.example.mediacenter.ui.requestHomeFocus
 import com.example.mediacenter.ui.setContent
 import com.example.mediacenter.ui.showSystemInfoDialog
@@ -29,12 +28,10 @@ import com.example.mediacenter.ui.components.errorState
 import com.example.mediacenter.ui.components.emptyState
 import com.example.mediacenter.ui.components.homeInlineError
 import com.example.mediacenter.ui.components.loadingScrim
-import com.example.mediacenter.ui.components.circleIconButton
 import com.example.mediacenter.ui.components.elevationCompat
 import com.example.mediacenter.ui.components.dp
 import com.example.mediacenter.ui.components.frameMatch
 import com.example.mediacenter.ui.components.label
-import com.example.mediacenter.ui.components.glassText
 import com.example.mediacenter.ui.components.horizontalFocusStrip
 import com.example.mediacenter.ui.components.iconPill
 import com.example.mediacenter.ui.components.gridColumns
@@ -60,18 +57,16 @@ import com.example.mediacenter.ui.views.PillIcon
 import com.example.mediacenter.ui.views.PillIconView
 
 internal fun MainActivity.renderHome(state: MediaUiState) {
-        // 首次进入且分类已就绪：焦点明确落在当前分类标签，而不是搜索按钮。
-        // 老人打开电视后左右键即可换类，不需要先找到/避开顶栏操作。
-        if (!homeInitialFocusApplied && !searchVisible && state.query.isBlank() &&
-            state.playing == null && state.selected == null && state.categories.isNotEmpty()
+        // 首次进入:焦点明确落在当前分类标签,而不是搜索按钮。老人打开电视后左右键即可换类。
+        // 分类加载失败(categories 为空)时 homeDefaultCategoryTarget 返回占位 chip
+        // (HomeFocusNoCategoryKey),保证分类栏仍有初始焦点(左键连按 5 次可调出诊断)。
+        if (!homeInitialFocusApplied && !searchVisible &&
+            state.playing == null && state.selected == null
         ) {
-            val allCats = listOf(ContentCategory(HomeContinueTabId, "继续观看")) + state.categories
-            val initialCategory = state.selectedCategoryId
-                ?.takeIf { id -> id == HomeContinueTabId || state.categories.any { it.id == id } }
-                ?: state.categories.firstOrNull()?.id
-                ?: HomeContinueTabId
-            homeFocusArea = HomeFocusArea.Category
-            pendingHomeFocus = HomeFocusTarget.Category(initialCategory)
+            homeDefaultCategoryTarget(state)?.let { target ->
+                homeFocusArea = HomeFocusArea.Category
+                pendingHomeFocus = target
+            }
         }
         clearHomeVideoList()
         val screen = FrameLayout(this).apply {
@@ -100,25 +95,21 @@ internal fun MainActivity.renderHome(state: MediaUiState) {
             }
         }
 
+        // 搜索面板承载全部搜索流程(输入 / 历史 / 热词 / 结果网格);首页永不显示 query,
+        // 关闭面板时 ViewModel.closeSearch() 会显式清空关键词并恢复分类内容。
         if (searchVisible) {
             resetHomeDetailsPrefetch()
             content.addView(View(this), LinearLayout.LayoutParams(match(), dp(60)))
-            content.addView(searchPanel(state), linearMatch())
+            content.addView(searchPanel(state, ::registerFocusTarget), linearMatch())
             setContent(screen)
             return
         }
 
-        if (state.query.isBlank()) {
-            content.addView(
-                homeTopBar(state, ::registerFocusTarget),
-                linearMatch(),
-            )
-        } else {
-            content.addView(searchModeBar(state.query, ::registerFocusTarget), linearMatch())
-        }
-        if (state.query.isBlank()) {
-            content.addView(homeSectionHeader(state), linearMatch())
-        }
+        content.addView(
+            homeTopBar(state, ::registerFocusTarget),
+            linearMatch(),
+        )
+        content.addView(homeSectionHeader(state), linearMatch())
         // 首页只有一个分类网格：分类标签在顶栏，不再有 Hero / 时长筛选 /
         // “查看全部”这类需要二次瞄准的入口。
         val body = FrameLayout(this).apply {
@@ -135,17 +126,16 @@ internal fun MainActivity.renderHome(state: MediaUiState) {
             state.loading && state.items.isEmpty() -> body.addView(centeredLoading("正在加载…"), frameMatch())
             state.error != null && state.items.isEmpty() -> body.addView(errorState(state.error, viewModel::retry, state.autoRetrying), frameMatch())
             displayItems.isEmpty() -> {
+                // 首页永不显示 query(搜索结果只在搜索面板内渲染),这里只有分类/继续观看两种空态。
                 val firstNormal = state.categories.firstOrNull()
                 val isYouTube = state.currentProvider == "youtube"
                 val emptyMsg = when {
-                    state.query.isNotBlank() -> "没有找到相关内容"
                     isContinue -> "还没有观看记录"
                     else -> "当前分类暂无内容"
                 }
                 val emptyDetail = when {
                     isContinue -> "看过的视频会自动出现在这里，方便接着看"
                     isYouTube -> "可以按搜索键直接搜索 YouTube 内容"
-                    state.query.isNotBlank() -> "换个关键词试试"
                     else -> "服务端还没有已上线的视频"
                 }
                 val emptyAction = when {
@@ -156,7 +146,7 @@ internal fun MainActivity.renderHome(state: MediaUiState) {
                         pendingHomeFocus = HomeFocusTarget.Category(firstNormal.id)
                         viewModel.selectCategory(firstNormal)
                     }
-                    isYouTube || state.query.isNotBlank() -> "去搜索" to {
+                    isYouTube -> "去搜索" to {
                         cancelPendingCategorySelect()
                         homeFocusArea = HomeFocusArea.Search
                         searchVisible = true
@@ -206,13 +196,14 @@ internal fun MainActivity.renderHome(state: MediaUiState) {
         }
 
         setContent(screen)
-        // 首次焦点循环只在"真实分类已存在且首屏无错误"时启动:没有真实分类时
-        // 占位 chip 永远满足不了"已聚焦真实分类"的完成条件,旧实现会在弱网首屏/
-        // 分类为空时每 180ms 重试 24 次并随每次 render 重开,持续抢走"重试/设置"
-        // 的焦点。等分类到达后的 render 再启动(见 startHomeInitialFocusLoop)。
-        if (!homeInitialFocusApplied && !searchVisible && state.query.isBlank() &&
-            state.playing == null && state.selected == null &&
-            state.error == null && state.categories.isNotEmpty()
+        // 首次焦点循环:分类已就绪时按真实分类 chip 启动;分类加载失败(含错误态)时也要启动,
+        // 否则占位 chip 拿不到初始焦点(首屏分类失败无初始焦点)。循环内部只在聚焦到
+        // 真实分类后才标记完成,聚焦占位 chip 后若用户已把焦点移走(重试/设置)立即放弃,
+        // 不会反复抢焦点;分类到达后的下一次 render 会重新启动循环落到真实 chip。
+        // 错误卡片的「重试」按钮不再主动 requestFocus(StateViews.errorState),初始焦点
+        // 统一交给分类栏;DOWN 键仍可从分类栏落到「重试」。
+        if (!homeInitialFocusApplied && !searchVisible &&
+            state.playing == null && state.selected == null
         ) {
             startHomeInitialFocusLoop(screen)
         }
@@ -298,10 +289,10 @@ internal fun MainActivity.homeTopBar(
         )
         brand.addView(brandMark, LinearLayout.LayoutParams(dp(34), dp(34)))
         brand.addView(
-            label("Media Center", 20f, Colors.TEXT_PRIMARY, bold = true, maxLines = 1),
+            label("Media Center", 26f, Colors.TEXT_PRIMARY, bold = true, maxLines = 1),
             LinearLayout.LayoutParams(wrap(), wrap()).withStartMargin(dp(10)),
         )
-        row.addView(brand, LinearLayout.LayoutParams(wrap(), dp(54)).withEndMargin(dp(16)))
+        row.addView(brand, LinearLayout.LayoutParams(wrap(), dp(48)).withEndMargin(dp(16)))
         // 中间弹性空白,把右侧动作推到最右。
         row.addView(View(this), LinearLayout.LayoutParams(0, 1, 1f))
 
@@ -314,7 +305,7 @@ internal fun MainActivity.homeTopBar(
             pill(
                 text = providerName,
                 selected = false,
-                heightDp = 54,
+                heightDp = 48,
                 horizontalPaddingDp = 22,
                 onClick = { showProviderDialog(state.providers, state.currentProvider) },
                 onFocusChange = { focused -> if (focused) homeFocusArea = HomeFocusArea.Search },
@@ -337,7 +328,14 @@ internal fun MainActivity.homeTopBar(
                             requestHomeFocus(HomeFocusTarget.Settings)
                             true
                         }
-                        KeyEvent.KEYCODE_DPAD_UP, KeyEvent.KEYCODE_DPAD_DOWN -> true
+                        KeyEvent.KEYCODE_DPAD_DOWN -> {
+                            homeDefaultCategoryTarget(currentState)?.let { target ->
+                                homeFocusArea = HomeFocusArea.Category
+                                requestHomeFocus(target)
+                                true
+                            } ?: false
+                        }
+                        KeyEvent.KEYCODE_DPAD_UP -> true
                         else -> false
                     }
                 }
@@ -349,9 +347,9 @@ internal fun MainActivity.homeTopBar(
             text = "设置",
             icon = PillIcon.Settings,
             selected = false,
-            heightDp = 54,
+            heightDp = 48,
             horizontalPaddingDp = 18,
-            onClick = { showSystemInfoDialog() },
+            onClick = { openSettings() },
             onFocusChange = { focused -> if (focused) homeFocusArea = HomeFocusArea.Search },
         ).apply {
             setOnKeyListener { _, keyCode, event ->
@@ -373,7 +371,16 @@ internal fun MainActivity.homeTopBar(
                         requestHomeFocus(HomeFocusTarget.Search)
                         true
                     }
-                    KeyEvent.KEYCODE_DPAD_UP, KeyEvent.KEYCODE_DPAD_DOWN -> true
+                    KeyEvent.KEYCODE_DPAD_DOWN -> {
+                        // 与分类 chip DOWN 一致:直接进入下方网格首卡;无内容时落到当前分类 chip
+                        // (分类加载失败时 homeDefaultCategoryTarget 返回占位 chip,DOWN 不会无响应)。
+                        homeDefaultCategoryTarget(currentState)?.let { target ->
+                            homeFocusArea = HomeFocusArea.Category
+                            requestHomeFocus(target)
+                            true
+                        } ?: false
+                    }
+                    KeyEvent.KEYCODE_DPAD_UP -> true
                     else -> false
                 }
             }
@@ -383,7 +390,7 @@ internal fun MainActivity.homeTopBar(
             text = "搜索",
             icon = PillIcon.Search,
             selected = false,
-            heightDp = 54,
+            heightDp = 48,
             horizontalPaddingDp = 18,
             onClick = {
                 cancelPendingCategorySelect()
@@ -402,9 +409,15 @@ internal fun MainActivity.homeTopBar(
                 if (event.action != KeyEvent.ACTION_DOWN) return@setOnKeyListener false
                 when (keyCode) {
                     KeyEvent.KEYCODE_DPAD_DOWN -> {
+                        // 与分类 chip DOWN 一致:有内容进网格首卡;无内容回当前分类 chip,
+                        // 首页「搜索」按钮按 DOWN 永远有响应。
                         currentState.items.firstOrNull()?.let { video ->
                             homeFocusArea = HomeFocusArea.Video
                             requestHomeFocus(HomeFocusTarget.Video(video.id))
+                            true
+                        } ?: homeDefaultCategoryTarget(currentState)?.let { target ->
+                            homeFocusArea = HomeFocusArea.Category
+                            requestHomeFocus(target)
                             true
                         } ?: false
                     }
@@ -430,7 +443,7 @@ internal fun MainActivity.homeTopBar(
             val chip = pill(
                 text = category.title,
                 selected = category.id == selectedId,
-                heightDp = 54,
+                heightDp = 48,
                 horizontalPaddingDp = 24,
                 onClick = {
                     cancelPendingCategorySelect()
@@ -518,7 +531,7 @@ internal fun MainActivity.homeTopBar(
                 }
             }
             registerFocusTarget(HomeFocusTarget.Category(category.id), chip)
-            chipRow.addView(chip, LinearLayout.LayoutParams(wrap(), dp(54)).withEndMargin(dp(12)))
+            chipRow.addView(chip, LinearLayout.LayoutParams(wrap(), dp(48)).withEndMargin(dp(12)))
         }
 
         // 分类加载失败(categories 为空)时分类栏也要有可聚焦元素:
@@ -530,7 +543,7 @@ internal fun MainActivity.homeTopBar(
             val placeholder = pill(
                 text = if (loadingCategories) "正在加载分类…" else "分类加载失败，按 OK 重试",
                 selected = false,
-                heightDp = 44,
+                heightDp = 48,
                 horizontalPaddingDp = 22,
                 onClick = { if (!loadingCategories) viewModel.retry() },
             ).apply {
@@ -557,7 +570,7 @@ internal fun MainActivity.homeTopBar(
                 }
             }
             registerFocusTarget(HomeFocusTarget.Category(HomeFocusNoCategoryKey), placeholder)
-            chipRow.addView(placeholder, LinearLayout.LayoutParams(wrap(), dp(44)).withEndMargin(dp(12)))
+            chipRow.addView(placeholder, LinearLayout.LayoutParams(wrap(), dp(48)).withEndMargin(dp(12)))
         }
 
         val scroll = HorizontalScrollView(this).apply {
@@ -571,10 +584,10 @@ internal fun MainActivity.homeTopBar(
             setPadding(dp(4), 0, dp(4), 0)
         }
         if (providerChip != null) {
-            row.addView(providerChip, LinearLayout.LayoutParams(wrap(), dp(54)).withStartMargin(dp(12)))
+            row.addView(providerChip, LinearLayout.LayoutParams(wrap(), dp(48)).withStartMargin(dp(12)))
         }
-        row.addView(settingsButton, LinearLayout.LayoutParams(wrap(), dp(54)).withStartMargin(dp(8)))
-        row.addView(searchButton, LinearLayout.LayoutParams(wrap(), dp(54)).withStartMargin(dp(8)))
+        row.addView(settingsButton, LinearLayout.LayoutParams(wrap(), dp(48)).withStartMargin(dp(8)))
+        row.addView(searchButton, LinearLayout.LayoutParams(wrap(), dp(48)).withStartMargin(dp(8)))
         container.addView(row, LinearLayout.LayoutParams(match(), wrap()))
         container.addView(
             scroll,
@@ -583,337 +596,347 @@ internal fun MainActivity.homeTopBar(
         return container
     }
 
-internal fun MainActivity.searchModeBar(
-        query: String,
-        registerFocusTarget: (HomeFocusTarget, View) -> Unit,
-    ): View {
-        val row = LinearLayout(this).apply {
-            gravity = Gravity.CENTER_VERTICAL
+/**
+ * 搜索面板:承载全部搜索流程——输入行 + 最近搜索 + 热门关键词(未搜索时),
+ * 提交后在同一面板内渲染结果网格 / 空态 / 错态 / 加载态(首页本身永不显示 query)。
+ * BACK(或「取消」)关闭面板回到首页并恢复分类焦点(MainActivity.closeSearchPanel)。
+ */
+internal fun MainActivity.searchPanel(
+    state: MediaUiState,
+    registerFocusTarget: (HomeFocusTarget, View) -> Unit,
+): View {
+    val panel = LinearLayout(this).apply {
+        orientation = LinearLayout.VERTICAL
+        setPadding(0, dp(22), 0, 0)
+        // 非滚动容器:关闭裁剪,给顶部按钮 1.05/1.06 倍聚焦放大留溢出空间
+        // (旧实现「取消」按钮贴右边界,聚焦时右侧焦点框被行/面板边界裁平)。
+        clipChildren = false
+        clipToPadding = false
+    }
+    val hasQuery = state.query.isNotBlank()
+
+    val row = LinearLayout(this).apply {
+        orientation = LinearLayout.HORIZONTAL
+        gravity = Gravity.CENTER_VERTICAL
+        setPadding(0, 0, 0, 0)
+        clipChildren = false
+        clipToPadding = false
+    }
+    val inputWrap = LinearLayout(this).apply {
+        orientation = LinearLayout.HORIZONTAL
+        gravity = Gravity.CENTER_VERTICAL
+        setPadding(dp(22), 0, dp(22), 0)
+        background = rounded(Colors.GlassFill, 999, 1, Colors.GlassBorder)
+        isFocusable = false
+        isClickable = true
+    }
+    val inputIcon = PillIconView(this, PillIcon.Search).apply {
+        setIconColor(Colors.TEXT_TERTIARY)
+    }
+    inputWrap.addView(inputIcon, LinearLayout.LayoutParams(dp(22), dp(22)).withEndMargin(dp(14)))
+    val input = EditText(this).apply {
+        setText(state.query)
+        hint = "输入关键词"
+        setSingleLine(true)
+        setTextColor(Colors.TEXT_PRIMARY)
+        setHintTextColor(Colors.TEXT_TERTIARY)
+        setTextSize(TypedValue.COMPLEX_UNIT_PX, 22f * tvDensity)
+        setPadding(0, 0, 0, 0)
+        background = null
+        imeOptions = EditorInfo.IME_ACTION_SEARCH
+        setSelectAllOnFocus(true)
+        setOnFocusChangeListener { view, focused ->
+            inputWrap.background = rounded(
+                if (focused) Colors.GlassFillStrong else Colors.GlassFill,
+                999,
+                if (focused) 2 else 1,
+                if (focused) Colors.APPLE_BLUE else Colors.GlassBorder,
+            )
+            inputIcon.setIconColor(if (focused) Colors.TEXT_PRIMARY else Colors.TEXT_TERTIARY)
+        }
+    }
+    // 提交搜索:面板保持打开,结果在面板内渲染;焦点交给结果首卡(homeFocusArea=Video,
+    // homeFocusTargetFor 按 "search:<query>" 分组恢复上次聚焦的卡片或落到首卡)。
+    fun submitSearch(rawKeyword: String): Boolean {
+        val keyword = rawKeyword.trim()
+        if (keyword.isBlank()) {
+            input.requestFocus()
+            return true
+        }
+        searchVisible = true
+        homeFocusArea = HomeFocusArea.Video
+        pendingHomeFocus = null
+        viewModel.search(keyword)
+        return true
+    }
+    inputWrap.setOnClickListener { input.requestFocus() }
+    input.setOnEditorActionListener { _, actionId, event ->
+        if (actionId == EditorInfo.IME_ACTION_SEARCH ||
+            (event?.action == KeyEvent.ACTION_DOWN && event.keyCode == KeyEvent.KEYCODE_ENTER)
+        ) {
+            submitSearch(input.text.toString())
+        } else {
+            false
+        }
+    }
+    inputWrap.addView(input, LinearLayout.LayoutParams(0, wrap(), 1f))
+    row.addView(inputWrap, LinearLayout.LayoutParams(0, dp(58), 1f))
+
+    val searchButton = primaryPill("搜索", heightDp = 48, horizontalPaddingDp = 30) {
+        submitSearch(input.text.toString())
+    }
+    var firstKeywordChip: View? = null
+    var firstRecentChip: View? = null
+    var clearHistoryChipView: View? = null
+    row.addView(searchButton, LinearLayout.LayoutParams(wrap(), dp(48)).withStartMargin(dp(14)))
+    val cancelButton = pill("取消", selected = false, heightDp = 58, horizontalPaddingDp = 28) {
+        closeSearchPanel()
+    }
+    row.addView(
+        cancelButton,
+        LinearLayout.LayoutParams(wrap(), dp(58)).withStartMargin(dp(12)),
+    )
+    // 已出结果时 DOWN 直接进入结果首卡;未搜索时进入历史/热词区。
+    fun focusFirstResult(): Boolean {
+        val first = currentState.items.firstOrNull() ?: return false
+        homeFocusArea = HomeFocusArea.Video
+        requestHomeFocus(HomeFocusTarget.Video(first.id))
+        return true
+    }
+    fun focusDownFromTopBar(): Boolean {
+        if (hasQuery) return focusFirstResult()
+        return (firstRecentChip ?: firstKeywordChip)?.requestFocus() == true
+    }
+    searchButton.setOnKeyListener { _, keyCode, event ->
+        if (event.action != KeyEvent.ACTION_DOWN) return@setOnKeyListener false
+        when (keyCode) {
+            KeyEvent.KEYCODE_DPAD_UP -> {
+                input.requestFocus()
+                true
+            }
+            KeyEvent.KEYCODE_DPAD_RIGHT -> {
+                cancelButton.requestFocus()
+                true
+            }
+            KeyEvent.KEYCODE_DPAD_DOWN -> focusDownFromTopBar()
+            else -> false
+        }
+    }
+    cancelButton.setOnKeyListener { _, keyCode, event ->
+        if (event.action != KeyEvent.ACTION_DOWN) return@setOnKeyListener false
+        when (keyCode) {
+            KeyEvent.KEYCODE_DPAD_UP -> {
+                input.requestFocus()
+                true
+            }
+            KeyEvent.KEYCODE_DPAD_LEFT -> {
+                searchButton.requestFocus()
+                true
+            }
+            KeyEvent.KEYCODE_DPAD_DOWN -> focusDownFromTopBar()
+            else -> false
+        }
+    }
+    registerFocusTarget(HomeFocusTarget.Search, searchButton)
+    panel.addView(row, linearMatch())
+
+    if (hasQuery) {
+        // ── 搜索结果:面板内渲染网格 / 加载 / 错误 / 空态 ──
+        panel.addView(
+            label("搜索：${state.query}", 15f, Colors.TEXT_TERTIARY, bold = true, maxLines = 1),
+            LinearLayout.LayoutParams(match(), wrap()).withTopMargin(dp(18)),
+        )
+        val body = FrameLayout(this).apply {
+            clipChildren = true
+            clipToPadding = true
+        }
+        val focusTarget = homeFocusTargetFor(state)
+        when {
+            state.loading && state.items.isEmpty() -> body.addView(centeredLoading("正在搜索…"), frameMatch())
+            state.error != null && state.items.isEmpty() -> body.addView(
+                errorState(state.error, viewModel::retry, state.autoRetrying),
+                frameMatch(),
+            )
+            state.items.isEmpty() -> {
+                val emptyAction = "重新搜索" to {
+                    homeFocusArea = HomeFocusArea.Search
+                    requestHomeFocus(HomeFocusTarget.Search)
+                    input.requestFocus()
+                }
+                body.addView(
+                    emptyState("没有找到相关内容", detail = "换个关键词试试", action = emptyAction),
+                    frameMatch(),
+                )
+            }
+            else -> {
+                body.addView(
+                    videoGrid(
+                        items = state.items,
+                        canLoadMore = state.canLoadMore,
+                        loadingMore = state.loadingMore,
+                        loadMoreError = state.loadMoreError,
+                        onRetryLoadMore = viewModel::retryLoadMore,
+                        focusTarget = focusTarget,
+                    ),
+                    frameMatch(),
+                )
+            }
+        }
+        if (state.error != null && state.items.isNotEmpty()) {
+            panel.addView(
+                homeInlineError(state.error),
+                LinearLayout.LayoutParams(match(), wrap()).apply { bottomMargin = dp(8) },
+            )
+        }
+        panel.addView(body, LinearLayout.LayoutParams(match(), 0, 1f))
+        // 已出结果:焦点落结果首卡(或上次聚焦的结果卡),不弹输入法。
+        panel.post {
+            val target = homeFocusTargetFor(currentState)
+            if (target is HomeFocusTarget.Video) {
+                requestHomeFocus(target)
+            } else {
+                focusFirstResult() || input.requestFocus()
+            }
+        }
+        return panel
+    }
+
+    // ── 未搜索:最近搜索(读 state.searchHistory,IO 由 ViewModel 完成)+ 热门关键词 ──
+    val recentSearches = state.searchHistory
+    if (recentSearches.isNotEmpty()) {
+        val historyHeader = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
-            setPadding(0, dp(8), 0, dp(14))
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, 0, 0, 0)
             clipChildren = false
             clipToPadding = false
         }
-        val queryButton = glassText(
-            "搜索：$query",
-            17f,
-            Colors.TEXT_PRIMARY,
-            onFocusChange = { focused ->
-                if (focused) homeFocusArea = HomeFocusArea.Search
-            },
-        ).apply {
-            setOnClickListener {
-                homeFocusArea = HomeFocusArea.Search
-                searchVisible = true
-                invalidateUi()
-            }
+        historyHeader.addView(
+            label("最近搜索", 13f, Colors.TEXT_TERTIARY, bold = true, maxLines = 1),
+            LinearLayout.LayoutParams(0, wrap(), 1f),
+        )
+        val clearHistoryChip = pill("清空历史", selected = false, heightDp = 48, horizontalPaddingDp = 14) {
+            viewModel.clearSearchHistory()
+        }.apply {
             setOnKeyListener { _, keyCode, event ->
-                if (event.action == KeyEvent.ACTION_DOWN && keyCode == KeyEvent.KEYCODE_DPAD_DOWN) {
-                    currentState.items.firstOrNull()?.let { video ->
-                        homeFocusArea = HomeFocusArea.Video
-                        requestHomeFocus(HomeFocusTarget.Video(video.id))
+                if (event.action != KeyEvent.ACTION_DOWN) return@setOnKeyListener false
+                when (keyCode) {
+                    KeyEvent.KEYCODE_DPAD_UP -> {
+                        cancelButton.requestFocus()
                         true
-                    } ?: false
+                    }
+                    KeyEvent.KEYCODE_DPAD_LEFT -> {
+                        (firstRecentChip ?: searchButton).requestFocus()
+                        true
+                    }
+                    KeyEvent.KEYCODE_DPAD_DOWN -> {
+                        firstKeywordChip?.requestFocus() == true
+                    }
+                    else -> false
+                }
+            }
+        }
+        clearHistoryChipView = clearHistoryChip
+        historyHeader.addView(clearHistoryChip, LinearLayout.LayoutParams(wrap(), dp(48)))
+        panel.addView(historyHeader, LinearLayout.LayoutParams(match(), wrap()).withTopMargin(dp(22)))
+
+        val historyRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(0, dp(8), 0, 0)
+            clipChildren = false
+            clipToPadding = false
+        }
+        recentSearches.forEachIndexed { idx, query ->
+            val chip = pill(query, selected = false, heightDp = 48, horizontalPaddingDp = 20) {
+                submitSearch(query)
+            }.apply {
+                setOnKeyListener { _, keyCode, event ->
+                    if (event.action == KeyEvent.ACTION_DOWN) {
+                        when (keyCode) {
+                            KeyEvent.KEYCODE_DPAD_UP -> {
+                                if (idx == recentSearches.size - 1 && clearHistoryChipView != null) {
+                                    clearHistoryChipView?.requestFocus() == true
+                                } else {
+                                    searchButton.requestFocus()
+                                }
+                            }
+                            KeyEvent.KEYCODE_DPAD_RIGHT -> {
+                                if (idx == recentSearches.size - 1 && clearHistoryChipView != null) {
+                                    clearHistoryChipView?.requestFocus() == true
+                                } else false
+                            }
+                            KeyEvent.KEYCODE_DPAD_DOWN -> {
+                                firstKeywordChip?.requestFocus() == true
+                            }
+                            else -> false
+                        }
+                    } else false
+                }
+            }
+            if (firstRecentChip == null) firstRecentChip = chip
+            historyRow.addView(
+                chip,
+                LinearLayout.LayoutParams(wrap(), dp(48)).withEndMargin(dp(10)),
+            )
+        }
+        panel.addView(horizontalFocusStrip(historyRow, padH = 6, padV = 4), linearMatch())
+    }
+
+    val providerTitle = state.providers.firstOrNull { it.id == state.currentProvider }?.let { it.name ?: it.id } ?: state.currentProvider
+    val hotTitle = if (providerTitle.isNotBlank()) "热门搜索 · $providerTitle" else "热门关键词"
+    panel.addView(
+        label(hotTitle, 13f, Colors.TEXT_TERTIARY, bold = true, maxLines = 1),
+        LinearLayout.LayoutParams(match(), wrap()).withTopMargin(dp(if (recentSearches.isNotEmpty()) 18 else 28)),
+    )
+    val keywordRow = LinearLayout(this).apply {
+        orientation = LinearLayout.HORIZONTAL
+        setPadding(0, dp(12), 0, 0)
+        clipChildren = false
+        clipToPadding = false
+    }
+    val hotKeywords = if (state.currentProvider == "youtube") {
+        YOUTUBE_SEARCH_HOT_KEYWORDS
+    } else {
+        SEARCH_HOT_KEYWORDS
+    }
+    hotKeywords.forEach { keyword ->
+        val chip = pill(keyword, selected = false, heightDp = 48, horizontalPaddingDp = 20) {
+            submitSearch(keyword)
+        }.apply {
+            setOnKeyListener { _, keyCode, event ->
+                if (event.action == KeyEvent.ACTION_DOWN && keyCode == KeyEvent.KEYCODE_DPAD_UP) {
+                    (firstRecentChip ?: searchButton).requestFocus()
+                    true
                 } else {
                     false
                 }
             }
         }
-        registerFocusTarget(HomeFocusTarget.Search, queryButton)
-        row.addView(queryButton, LinearLayout.LayoutParams(0, dp(54), 1f))
-        row.addView(
-            iconPill(
-                text = "清除",
-                icon = PillIcon.Close,
-                selected = false,
-                heightDp = 54,
-                horizontalPaddingDp = 22,
-                onClick = { exitSearchMode() },
-                onFocusChange = { focused ->
-                    if (focused) homeFocusArea = HomeFocusArea.Search
-                },
-            ),
-            LinearLayout.LayoutParams(wrap(), dp(54)).withStartMargin(dp(14)),
+        if (firstKeywordChip == null) firstKeywordChip = chip
+        keywordRow.addView(
+            chip,
+            LinearLayout.LayoutParams(wrap(), dp(48)).withEndMargin(dp(10)),
         )
-        row.getChildAt(1)?.setOnKeyListener { _, keyCode, event ->
-            if (event.action == KeyEvent.ACTION_DOWN && keyCode == KeyEvent.KEYCODE_DPAD_DOWN) {
-                currentState.items.firstOrNull()?.let { video ->
-                    homeFocusArea = HomeFocusArea.Video
-                    requestHomeFocus(HomeFocusTarget.Video(video.id))
-                    true
-                } ?: false
-            } else {
-                false
-            }
-        }
-        return row
     }
-
-internal fun MainActivity.searchPanel(state: MediaUiState): View {
-        val panel = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(0, dp(22), 0, 0)
-            // 非滚动容器:关闭裁剪,给顶部按钮 1.05/1.06 倍聚焦放大留溢出空间
-            // (旧实现「取消」按钮贴右边界,聚焦时右侧焦点框被行/面板边界裁平)。
-            clipChildren = false
-            clipToPadding = false
-        }
-
-        val row = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            setPadding(0, 0, 0, 0)
-            clipChildren = false
-            clipToPadding = false
-        }
-        val inputWrap = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(22), 0, dp(22), 0)
-            background = rounded(Colors.GlassFill, 999, 1, Colors.GlassBorder)
-            isFocusable = false
-            isClickable = true
-        }
-        val inputIcon = PillIconView(this, PillIcon.Search).apply {
-            setIconColor(Colors.TEXT_TERTIARY)
-        }
-        inputWrap.addView(inputIcon, LinearLayout.LayoutParams(dp(22), dp(22)).withEndMargin(dp(14)))
-        val input = EditText(this).apply {
-            setText(state.query)
-            hint = "输入关键词"
-            setSingleLine(true)
-            setTextColor(Colors.TEXT_PRIMARY)
-            setHintTextColor(Colors.TEXT_TERTIARY)
-            setTextSize(TypedValue.COMPLEX_UNIT_PX, 22f * tvDensity)
-            setPadding(0, 0, 0, 0)
-            background = null
-            imeOptions = EditorInfo.IME_ACTION_SEARCH
-            setSelectAllOnFocus(true)
-            setOnFocusChangeListener { view, focused ->
-                inputWrap.background = rounded(
-                    if (focused) Colors.GlassFillStrong else Colors.GlassFill,
-                    999,
-                    if (focused) 2 else 1,
-                    if (focused) Colors.APPLE_BLUE else Colors.GlassBorder,
-                )
-                inputIcon.setIconColor(if (focused) Colors.TEXT_PRIMARY else Colors.TEXT_TERTIARY)
-            }
-        }
-        fun submitSearch(rawKeyword: String): Boolean {
-            val keyword = rawKeyword.trim()
-            if (keyword.isBlank()) {
-                input.requestFocus()
-                return true
-            }
-            SearchHistory.record(this, keyword)
-            searchVisible = false
-            homeFocusArea = HomeFocusArea.Video
-            pendingHomeFocus = null
-            viewModel.search(keyword)
-            return true
-        }
-        inputWrap.setOnClickListener { input.requestFocus() }
-        input.setOnEditorActionListener { _, actionId, event ->
-            if (actionId == EditorInfo.IME_ACTION_SEARCH ||
-                (event?.action == KeyEvent.ACTION_DOWN && event.keyCode == KeyEvent.KEYCODE_ENTER)
-            ) {
-                submitSearch(input.text.toString())
-            } else {
-                false
-            }
-        }
-        inputWrap.addView(input, LinearLayout.LayoutParams(0, wrap(), 1f))
-        row.addView(inputWrap, LinearLayout.LayoutParams(0, dp(58), 1f))
-
-        val searchButton = primaryPill("搜索", heightDp = 48, horizontalPaddingDp = 30) {
+    // 滚动容器必须裁剪(否则滚动时热词会画到页面留白/屏幕边缘),
+    // 用 padding + clipToPadding=false 给 chip 焦点放大留余量。
+    panel.addView(horizontalFocusStrip(keywordRow, padH = 6, padV = 4), linearMatch())
+    input.setOnKeyListener { _, keyCode, event ->
+        if (event.action == KeyEvent.ACTION_DOWN && keyCode == KeyEvent.KEYCODE_DPAD_DOWN) {
+            searchButton.requestFocus()
+            true
+        } else if (event.action == KeyEvent.ACTION_DOWN &&
+            (keyCode == KeyEvent.KEYCODE_DPAD_CENTER || keyCode == KeyEvent.KEYCODE_ENTER)
+        ) {
             submitSearch(input.text.toString())
-        }
-        var firstKeywordChip: View? = null
-        var firstRecentChip: View? = null
-        var clearHistoryChipView: View? = null
-        row.addView(searchButton, LinearLayout.LayoutParams(wrap(), dp(48)).withStartMargin(dp(14)))
-        val cancelButton = pill("取消", selected = false, heightDp = 58, horizontalPaddingDp = 28) {
-            searchVisible = false
-            pendingHomeFocus = homeDefaultCategoryTarget(currentState)
-            invalidateUi()
-        }
-        row.addView(
-            cancelButton,
-            LinearLayout.LayoutParams(wrap(), dp(58)).withStartMargin(dp(12)),
-        )
-        searchButton.setOnKeyListener { _, keyCode, event ->
-            if (event.action != KeyEvent.ACTION_DOWN) return@setOnKeyListener false
-            when (keyCode) {
-                KeyEvent.KEYCODE_DPAD_UP -> {
-                    input.requestFocus()
-                    true
-                }
-                KeyEvent.KEYCODE_DPAD_RIGHT -> {
-                    cancelButton.requestFocus()
-                    true
-                }
-                KeyEvent.KEYCODE_DPAD_DOWN -> {
-                    (firstRecentChip ?: firstKeywordChip)?.requestFocus() == true
-                }
-                else -> false
-            }
-        }
-        cancelButton.setOnKeyListener { _, keyCode, event ->
-            if (event.action != KeyEvent.ACTION_DOWN) return@setOnKeyListener false
-            when (keyCode) {
-                KeyEvent.KEYCODE_DPAD_UP -> {
-                    input.requestFocus()
-                    true
-                }
-                KeyEvent.KEYCODE_DPAD_LEFT -> {
-                    searchButton.requestFocus()
-                    true
-                }
-                KeyEvent.KEYCODE_DPAD_DOWN -> {
-                    (clearHistoryChipView ?: firstRecentChip ?: firstKeywordChip)?.requestFocus() == true
-                }
-                else -> false
-            }
-        }
-        panel.addView(row, linearMatch())
-
-        val recentSearches = SearchHistory.entries(this)
-        if (recentSearches.isNotEmpty()) {
-            val historyHeader = LinearLayout(this).apply {
-                orientation = LinearLayout.HORIZONTAL
-                gravity = Gravity.CENTER_VERTICAL
-                setPadding(0, 0, 0, 0)
-                clipChildren = false
-                clipToPadding = false
-            }
-            historyHeader.addView(
-                label("最近搜索", 13f, Colors.TEXT_TERTIARY, bold = true, maxLines = 1),
-                LinearLayout.LayoutParams(0, wrap(), 1f),
-            )
-            val clearHistoryChip = pill("清空历史", selected = false, heightDp = 36, horizontalPaddingDp = 14) {
-                SearchHistory.clear(this)
-                invalidateUi()
-            }.apply {
-                setOnKeyListener { _, keyCode, event ->
-                    if (event.action != KeyEvent.ACTION_DOWN) return@setOnKeyListener false
-                    when (keyCode) {
-                        KeyEvent.KEYCODE_DPAD_UP -> {
-                            cancelButton.requestFocus()
-                            true
-                        }
-                        KeyEvent.KEYCODE_DPAD_LEFT -> {
-                            (firstRecentChip ?: searchButton).requestFocus()
-                            true
-                        }
-                        KeyEvent.KEYCODE_DPAD_DOWN -> {
-                            firstKeywordChip?.requestFocus() == true
-                        }
-                        else -> false
-                    }
-                }
-            }
-            clearHistoryChipView = clearHistoryChip
-            historyHeader.addView(clearHistoryChip, LinearLayout.LayoutParams(wrap(), dp(36)))
-            panel.addView(historyHeader, LinearLayout.LayoutParams(match(), wrap()).withTopMargin(dp(22)))
-
-            val historyRow = LinearLayout(this).apply {
-                orientation = LinearLayout.HORIZONTAL
-                setPadding(0, dp(8), 0, 0)
-                clipChildren = false
-                clipToPadding = false
-            }
-            recentSearches.forEachIndexed { idx, query ->
-                val chip = pill(query, selected = false, heightDp = 48, horizontalPaddingDp = 20) {
-                    submitSearch(query)
-                }.apply {
-                    setOnKeyListener { _, keyCode, event ->
-                        if (event.action == KeyEvent.ACTION_DOWN) {
-                            when (keyCode) {
-                                KeyEvent.KEYCODE_DPAD_UP -> {
-                                    if (idx == recentSearches.size - 1 && clearHistoryChipView != null) {
-                                        clearHistoryChipView?.requestFocus() == true
-                                    } else {
-                                        searchButton.requestFocus()
-                                    }
-                                }
-                                KeyEvent.KEYCODE_DPAD_RIGHT -> {
-                                    if (idx == recentSearches.size - 1 && clearHistoryChipView != null) {
-                                        clearHistoryChipView?.requestFocus() == true
-                                    } else false
-                                }
-                                KeyEvent.KEYCODE_DPAD_DOWN -> {
-                                    firstKeywordChip?.requestFocus() == true
-                                }
-                                else -> false
-                            }
-                        } else false
-                    }
-                }
-                if (firstRecentChip == null) firstRecentChip = chip
-                historyRow.addView(
-                    chip,
-                    LinearLayout.LayoutParams(wrap(), dp(48)).withEndMargin(dp(10)),
-                )
-            }
-            panel.addView(horizontalFocusStrip(historyRow, padH = 6, padV = 4), linearMatch())
-        }
-
-        val providerTitle = state.providers.firstOrNull { it.id == state.currentProvider }?.let { it.name ?: it.id } ?: state.currentProvider
-        val hotTitle = if (providerTitle.isNotBlank()) "热门搜索 · $providerTitle" else "热门关键词"
-        panel.addView(
-            label(hotTitle, 13f, Colors.TEXT_TERTIARY, bold = true, maxLines = 1),
-            LinearLayout.LayoutParams(match(), wrap()).withTopMargin(dp(if (recentSearches.isNotEmpty()) 18 else 28)),
-        )
-        val keywordRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            setPadding(0, dp(12), 0, 0)
-            clipChildren = false
-            clipToPadding = false
-        }
-        val hotKeywords = if (state.currentProvider == "youtube") {
-            YOUTUBE_SEARCH_HOT_KEYWORDS
         } else {
-            SEARCH_HOT_KEYWORDS
+            false
         }
-        hotKeywords.forEach { keyword ->
-            val chip = pill(keyword, selected = false, heightDp = 48, horizontalPaddingDp = 20) {
-                submitSearch(keyword)
-            }.apply {
-                setOnKeyListener { _, keyCode, event ->
-                    if (event.action == KeyEvent.ACTION_DOWN && keyCode == KeyEvent.KEYCODE_DPAD_UP) {
-                        (firstRecentChip ?: searchButton).requestFocus()
-                        true
-                    } else {
-                        false
-                    }
-                }
-            }
-            if (firstKeywordChip == null) firstKeywordChip = chip
-            keywordRow.addView(
-                chip,
-                // 之前父级固定 44dp 覆盖了 pill 的 48dp 最小热区,热词 chip 偏矮;
-                // 与 48dp 焦点目标下限对齐。
-                LinearLayout.LayoutParams(wrap(), dp(48)).withEndMargin(dp(10)),
-            )
-        }
-        // 滚动容器必须裁剪(否则滚动时热词会画到页面留白/屏幕边缘),
-        // 用 padding + clipToPadding=false 给 chip 焦点放大留余量。
-        panel.addView(horizontalFocusStrip(keywordRow, padH = 6, padV = 4), linearMatch())
-        input.setOnKeyListener { _, keyCode, event ->
-            if (event.action == KeyEvent.ACTION_DOWN && keyCode == KeyEvent.KEYCODE_DPAD_DOWN) {
-                searchButton.requestFocus()
-                true
-            } else if (event.action == KeyEvent.ACTION_DOWN &&
-                (keyCode == KeyEvent.KEYCODE_DPAD_CENTER || keyCode == KeyEvent.KEYCODE_ENTER)
-            ) {
-                submitSearch(input.text.toString())
-            } else {
-                false
-            }
-        }
-        panel.post { input.requestFocus() }
-        return panel
     }
+    panel.post { input.requestFocus() }
+    return panel
+}
+
 
 internal fun MainActivity.clearHomeVideoList() {
         cancelPendingCategorySelect()
@@ -970,9 +993,14 @@ internal fun MainActivity.prefetchVisibleHomeDetails(videos: List<VideoSummary>)
     }
 
 
-/** 分类标题：让用户一眼知道当前看的是哪一类，而不是只靠顶部选中的小胶囊。 */
+/**
+ * 分类标题(与 normal 的 pageTitle 行同口径):titleLarge 22sp 标题 + 12dp 间距 +
+ * bodyLarge 18sp 计数——「共 N 部」(服务端 total,未知时回退已加载条数)/
+ * 「N 个进行中」(继续观看)。让用户一眼知道当前看的是哪一类、有多少内容。
+ */
 internal fun MainActivity.homeSectionHeader(state: MediaUiState): View {
-    val title = if (state.selectedCategoryId == HomeContinueTabId) {
+    val isContinue = state.selectedCategoryId == HomeContinueTabId
+    val title = if (isContinue) {
         "继续观看"
     } else {
         state.categories
@@ -980,12 +1008,20 @@ internal fun MainActivity.homeSectionHeader(state: MediaUiState): View {
             ?.title
             ?: "视频"
     }
+    // total 为 0 表示服务端未下发,回退到已加载条数(分页中会随加载增长)。
+    val count = if (state.total > 0) state.total else state.items.size
+    val countText = if (isContinue) "${count} 个进行中" else "共 ${count} 部"
     return LinearLayout(this).apply {
-        orientation = LinearLayout.VERTICAL
+        orientation = LinearLayout.HORIZONTAL
+        gravity = Gravity.CENTER_VERTICAL
         setPadding(0, dp(18), 0, dp(6))
         addView(
-            label(title, 26f, Colors.TEXT_PRIMARY, bold = true, maxLines = 1),
-            linearMatch(),
+            label(title, 22f, Colors.TEXT_PRIMARY, bold = true, maxLines = 1),
+            LinearLayout.LayoutParams(wrap(), wrap()),
+        )
+        addView(
+            label(countText, 18f, Colors.TEXT_SECONDARY, maxLines = 1),
+            LinearLayout.LayoutParams(wrap(), wrap()).withStartMargin(dp(12)),
         )
     }
 }

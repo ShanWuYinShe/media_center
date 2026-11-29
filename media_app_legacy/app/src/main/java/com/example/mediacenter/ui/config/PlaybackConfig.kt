@@ -29,7 +29,8 @@ val ThumbnailRetryBackoffMs = longArrayOf(400L, 1200L)
 const val ViewTypeVideo = 1
 const val ViewTypeFooter = 2
 const val FooterStableId = Long.MIN_VALUE
-const val CategorySelectDebounceMs = 280L
+// 分类 chip 聚焦防抖:停留 120ms 才切换分类,快速划过不请求(与 normal 同值)。
+const val CategorySelectDebounceMs = 120L
 
 const val DIAGNOSTIC_LEFT_PRESS_COUNT = 5
 
