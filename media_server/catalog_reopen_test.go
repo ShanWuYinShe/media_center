@@ -42,9 +42,16 @@ func TestCatalogReopenRecoversFromStartupFailure(t *testing.T) {
 	if health.Code != http.StatusServiceUnavailable {
 		t.Fatalf("healthz = %d, want 503", health.Code)
 	}
-	if !strings.Contains(health.Body.String(), "catalog\"") ||
-		!strings.Contains(health.Body.String(), "not a directory") {
-		t.Fatalf("healthz should expose catalog error, got %s", health.Body.String())
+	// 公开探针只给状态;具体原因(可能含 DB 路径)仅容器内 /health 回显。
+	if !strings.Contains(health.Body.String(), "\"catalog\":\"error\"") ||
+		strings.Contains(health.Body.String(), "not a directory") {
+		t.Fatalf("healthz should expose catalog status only, got %s", health.Body.String())
+	}
+	detail := httptest.NewRecorder()
+	s.ServeHTTP(detail, httptest.NewRequest(http.MethodGet, "/health", nil))
+	if !strings.Contains(detail.Body.String(), "\"catalog\":\"error\"") ||
+		!strings.Contains(detail.Body.String(), "not a directory") {
+		t.Fatalf("/health should expose catalog error, got %s", detail.Body.String())
 	}
 
 	// 解除阻塞,后台重开成功后应自动恢复(无需重启)。
