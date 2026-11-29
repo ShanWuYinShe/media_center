@@ -293,7 +293,8 @@ fun SettingsScreen(onBack: () -> Unit) {
                 InfoRow("视频源", providerDisplayName(MediaRepositoryHolder.repository.currentProvider))
                 InfoRow("服务端", BuildConfig.MEDIA_SERVER_URL)
                 InfoRow("服务端版本", serverVersion)
-                InfoRow("网络加速", preferredIpStatus)
+                // 「关于」里只展示当前命中的节点状态;操作入口在下方同名分区,信息行换名避免重复。
+    InfoRow("优选节点", preferredIpStatus)
             }
             item {
                 SectionTitle("网络加速")

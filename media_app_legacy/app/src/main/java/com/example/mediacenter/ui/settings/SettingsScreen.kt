@@ -201,7 +201,8 @@ internal fun MainActivity.renderSettings() {
         val version = runCatching { mediaApi.serverVersion() }.getOrNull()
         serverVersionView.text = version ?: "无法获取"
     }
-    val prefIpView = infoRow("网络加速", PreferredIpStore.statusText())
+    // 「关于」里只展示当前命中的节点状态;操作入口在下方同名分区,信息行换名避免重复。
+    val prefIpView = infoRow("优选节点", PreferredIpStore.statusText())
 
     // ── 网络加速 ──
     sectionTitle("网络加速")
