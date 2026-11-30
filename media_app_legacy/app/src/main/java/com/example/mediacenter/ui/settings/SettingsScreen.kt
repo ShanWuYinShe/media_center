@@ -21,6 +21,7 @@ import com.example.mediacenter.net.PreferredIpStore
 import com.example.mediacenter.player.LegacyPlaybackMediaCache
 import com.example.mediacenter.ui.applySafeDialogLayout
 import com.example.mediacenter.ui.closeSettings
+import com.example.mediacenter.ui.runCatchingCancellable
 import com.example.mediacenter.ui.setContent
 import com.example.mediacenter.ui.showSystemInfoDialog
 import com.example.mediacenter.ui.components.appBackground
@@ -149,7 +150,7 @@ internal fun MainActivity.renderSettings() {
     /** 破坏性操作二次确认:默认焦点在「取消」,确认必须先右移再按 OK。 */
     fun confirm(title: String, message: String, onConfirm: () -> Unit) {
         val activity = this
-        Dialog(activity).apply {
+        val dialog = Dialog(activity).apply {
             requestWindowFeature(Window.FEATURE_NO_TITLE)
             setCanceledOnTouchOutside(false)
             val card = LinearLayout(activity).apply {
@@ -180,7 +181,10 @@ internal fun MainActivity.renderSettings() {
             window?.setBackgroundDrawableResource(android.R.color.transparent)
             applySafeDialogLayout(0.46f)
             cancel.post { cancel.requestFocus() }
-        }.show()
+        }
+        // 登记到 Activity:onDestroy 统一 dismiss,页面还在但 Activity 已销毁时避免 WindowLeaked。
+        settingsDialogs.add(dialog)
+        dialog.show()
     }
 
     // ── IO 包装:磁盘操作统一放 IO 线程,回主线程给反馈 ──
@@ -198,11 +202,19 @@ internal fun MainActivity.renderSettings() {
     infoRow("服务端", BuildConfig.MEDIA_SERVER_URL)
     val serverVersionView = infoRow("服务端版本", "获取中…")
     scope.launch {
-        val version = runCatching { mediaApi.serverVersion() }.getOrNull()
+        // 取消友好:lifecycleScope 随 Activity 销毁取消时,不让 runCatching 吞掉 CancellationException
+        // 后把「无法获取」回写到已销毁窗口的 View 上。
+        val version = runCatchingCancellable { mediaApi.serverVersion() }.getOrNull()
         serverVersionView.text = version ?: "无法获取"
     }
     // 「关于」里只展示当前命中的节点状态;操作入口在下方同名分区,信息行换名避免重复。
-    val prefIpView = infoRow("优选节点", PreferredIpStore.statusText())
+    // statusText() 读 SharedPreferences(磁盘):主线程只建行,文案在 IO 线程取好后回填。
+    val prefIpView = infoRow("优选节点", "获取中…")
+    scope.launch {
+        prefIpView.text = withContext(Dispatchers.IO) {
+            runCatching { PreferredIpStore.statusText() }.getOrElse { "无法获取" }
+        }
+    }
 
     // ── 网络加速 ──
     sectionTitle("网络加速")
@@ -275,12 +287,9 @@ internal fun MainActivity.renderSettings() {
             say("已清除")
         }
     }
-    val mediaCacheBytes = runCatching { LegacyPlaybackMediaCache.cacheSizeBytes(this) }.getOrDefault(-1L)
-    val cacheSizeLabel = mediaCacheBytes.takeIf { it > 0 }?.let { bytes ->
-        val mb = bytes / 1024 / 1024
-        if (mb > 0) " (${mb}MB)" else " (<1MB)"
-    }.orEmpty()
-    actionRow("清除播放缓存$cacheSizeLabel") {
+    // cacheSizeBytes 遍历缓存目录算占用:主线程扫缓存会卡顿,行文案在 IO 线程取好后回填。
+    val cacheActionLabel = "清除播放缓存"
+    val clearCacheRow = actionRow(cacheActionLabel) {
         confirm(
             "清除播放缓存",
             "将清空已缓存的播放媒体片段(预取与边看边存的部分),下次播放重新从网络加载。若正在播放,可能有短暂卡顿后自动恢复。",
@@ -294,6 +303,16 @@ internal fun MainActivity.renderSettings() {
                 }
             }
         }
+    }
+    scope.launch {
+        val sizeSuffix = withContext(Dispatchers.IO) {
+            val bytes = runCatching { LegacyPlaybackMediaCache.cacheSizeBytes(this@renderSettings) }.getOrDefault(-1L)
+            bytes.takeIf { it > 0 }?.let { b ->
+                val mb = b / 1024 / 1024
+                if (mb > 0) " (${mb}MB)" else " (<1MB)"
+            }.orEmpty()
+        }
+        clearCacheRow.text = cacheActionLabel + sizeSuffix
     }
 
     // ── 诊断 ──
@@ -325,7 +344,7 @@ internal fun MainActivity.renderSettings() {
 /** 日志阅读弹窗:可滚动文本,UP/DOWN 步进滚动;关闭按钮默认聚焦。 */
 internal fun MainActivity.showLogDialog(logs: String) {
     val activity = this
-    Dialog(activity).apply {
+    val dialog = Dialog(activity).apply {
         requestWindowFeature(Window.FEATURE_NO_TITLE)
         val card = LinearLayout(activity).apply {
             orientation = LinearLayout.VERTICAL
@@ -380,13 +399,15 @@ internal fun MainActivity.showLogDialog(logs: String) {
         window?.setBackgroundDrawableResource(android.R.color.transparent)
         applySafeDialogLayout(0.62f, 0.72f)
         close.post { close.requestFocus() }
-    }.show()
+    }
+    settingsDialogs.add(dialog)
+    dialog.show()
 }
 
 /** 二次确认(供弹窗内复用):默认焦点在「取消」。 */
 internal fun MainActivity.confirmFromDialog(title: String, message: String, onConfirm: () -> Unit) {
     val activity = this
-    Dialog(activity).apply {
+    val dialog = Dialog(activity).apply {
         requestWindowFeature(Window.FEATURE_NO_TITLE)
         setCanceledOnTouchOutside(false)
         val card = LinearLayout(activity).apply {
@@ -415,6 +436,8 @@ internal fun MainActivity.confirmFromDialog(title: String, message: String, onCo
         window?.setBackgroundDrawableResource(android.R.color.transparent)
         applySafeDialogLayout(0.46f)
         cancel.post { cancel.requestFocus() }
-    }.show()
+    }
+    settingsDialogs.add(dialog)
+    dialog.show()
 }
 

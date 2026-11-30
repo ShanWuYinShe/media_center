@@ -936,7 +936,9 @@ internal fun MainActivity.showWatchHistoryManageDialog(
             clipChildren = false
             clipToPadding = false
         }
-        val removeBtn = primaryPill("从继续观看中移除", heightDp = 48, horizontalPaddingDp = 24) {
+        // 破坏性操作不用主按钮样式(Apple Blue 实底会把视觉重心引向「移除」),与「重新从头播放」
+        // 同为普通胶囊;首焦点落「取消」,见下方 setOnShowListener。
+        val removeBtn = pill("从继续观看中移除", selected = false, heightDp = 48, horizontalPaddingDp = 24) {
             dismiss()
             onRemove()
         }
@@ -955,8 +957,9 @@ internal fun MainActivity.showWatchHistoryManageDialog(
         // 与其它弹窗一致:窗口背景透明,否则系统默认 Dialog 底色会在圆角卡片外露出一圈。
         window?.setBackgroundDrawableResource(android.R.color.transparent)
         applySafeDialogLayout(0.46f)
+        // 首焦点在「取消」:移除是破坏性操作,遥控器盲按 OK 不能误触;要移除需先 UP 两次。
         setOnShowListener {
-            removeBtn.requestFocus()
+            cancelBtn.requestFocus()
         }
         show()
     }
