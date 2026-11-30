@@ -431,6 +431,8 @@ func (s *mediaServer) handleYouTubeSearch(w http.ResponseWriter, r *http.Request
 	if err != nil {
 		log.Printf("youtube search %q: %v", query, err)
 		if isExtractorBusy(err) {
+			// extractor 正常回"忙"= 可达,关闭半开探测(同 resolve 路径)。
+			s.youtubeCircuit().recordSuccess()
 			s.writeYouTubeBusy(w)
 			return
 		}
@@ -447,6 +449,8 @@ func (s *mediaServer) handleYouTubeSearch(w http.ResponseWriter, r *http.Request
 			s.writeYouTubeUnavailable(w, "UPSTREAM_UNAVAILABLE", "YouTube 服务暂不可用，请稍后重试。")
 			return
 		}
+		// 旧版 extractor 的裸 502 落到内容类兼容路径:上游有响应即视为可达。
+		s.youtubeCircuit().recordSuccess()
 		s.writeError(w, &apiError{Status: http.StatusBadGateway, Code: "UPSTREAM_ERROR", Message: "YouTube 搜索暂不可用,请稍后再试。"})
 		return
 	}
@@ -550,8 +554,10 @@ func (s *mediaServer) handleYouTubeResolve(w http.ResponseWriter, r *http.Reques
 			return
 		}
 		// 容量繁忙 ≠ 视频受限:返回 503 + Retry-After,让 App 提示"服务繁忙"
-		// 而不是误导用户以为该视频不可播。
+		// 而不是误导用户以为该视频不可播。extractor 正常回"忙"说明它活着,
+		// 对熔断器而言是可达信号:关闭半开探测,否则首个探测撞上繁忙会把全站锁 90s。
 		if isExtractorBusy(err) {
+			s.youtubeCircuit().recordSuccess()
 			s.writeYouTubeBusy(w)
 			return
 		}
@@ -573,6 +579,9 @@ func (s *mediaServer) handleYouTubeResolve(w http.ResponseWriter, r *http.Reques
 				expiresAt: time.Now().Add(resolveNegativeCacheTTL),
 			})
 		}
+		// 内容类失败(视频受限/无格式)是 extractor 跑完 yt-dlp 后给出的判定,
+		// 基础设施本身健康:按成功回报,关闭可能存在的半开探测。
+		s.youtubeCircuit().recordSuccess()
 		s.writeError(w, &apiError{Status: http.StatusBadGateway, Code: "RESOLVE_FAILED", Message: "播放地址解析失败,该视频可能受限或稍后再试。"})
 		return
 	}

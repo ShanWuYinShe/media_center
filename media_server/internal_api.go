@@ -21,6 +21,10 @@ type internalExportTail struct {
 	Status      string             `json:"status"`
 	Collections []CollectionExport `json:"collections"`
 	ExportedAt  string             `json:"exportedAt"`
+	// Truncated 非 nil 表示 items 中途写出失败:JSON 仍是完整可解析的,但备份不可用;
+	// 备份脚本据此判定(curl 的退出码会是 0,不能只看退出码)。
+	Truncated *bool  `json:"truncated,omitempty"`
+	Error     string `json:"error,omitempty"`
 }
 
 // 内部管理接口(/internal/*):仅供内网可信调用方(部署侧管理工具/admin)管理分类维护数据库
@@ -449,9 +453,19 @@ func (s *mediaServer) handleInternalExport(w http.ResponseWriter, r *http.Reques
 		return nil
 	})
 	if err != nil {
-		// 响应头已发出,无法再改状态码;客户端(含备份脚本)会因 JSON 不完整
-		// 而失败,而不是拿到一份看似完整的半截备份。
+		// 响应头已发出,无法再改状态码。补上带内截断标记收尾,让 JSON 仍完整可解析、
+		// 且备份脚本能靠 truncated=true 判定不可用(curl 退出码为 0,不能只看退出码);
+		// 客户端已断开时写入失败也无妨。
 		log.Printf("export members: %v (aborted after %d items)", err, count)
+		truncated := true
+		tail, marshalErr := json.Marshal(internalExportTail{
+			Count:     count,
+			Truncated: &truncated,
+			Error:     fmt.Sprintf("export aborted after %d items: %v", count, err),
+		})
+		if marshalErr == nil {
+			_, _ = w.Write(append([]byte("],"), tail[1:]...))
+		}
 		return
 	}
 	tail, err := json.Marshal(internalExportTail{
