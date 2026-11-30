@@ -109,6 +109,14 @@ adb -s "$SERIAL" shell getprop sys.boot_completed   # 轮询到 1
 
 模拟器只作为 fallback：其渲染、性能、输入设备与真机不同，**模拟器专属限制不得当作真机结论，真机结论也不得套用模拟器坐标/性能**；走查记录写明「无 TV 真机的原因 + AVD 名」。
 
+### Before/After 截图取证（UI 改动 PR 必带，见 github-ci-flow「UI / 交互类改动」）
+
+- **APK 来源**：改前 = main HEAD 的 CI 产物（`gh run list --workflow=ci.yml --branch main --limit 1 --json databaseId,headSha` → `gh run download <run_id> -n ci-apks-<run_id>`，内含 `media-app-normal-ci.apk` / `media-app-legacy-ci.apk`，release 构建 + 临时 debug 签名，versionCode 为 `0.1.0-dev`=1000）；改后 = 本 PR 的 CI 产物。两端同包名 `com.example.mediacenter`，**切换变体或换 APK 必须先 `adb uninstall`**（CI 临时 debug 签名每个 runner 不同，`install -r` 会报 `INSTALL_FAILED_UPDATE_INCOMPATIBLE`；模拟器里若装过正式版还会报 `INSTALL_FAILED_VERSION_DOWNGRADE`）。
+- **模拟器已有正式版时的处置**：`MediaCenterTV` AVD 快照里通常装着线上版本（versionCode 远大于 1000），用 `-no-snapshot-save` 启动后 `uninstall` 不会写回用户快照，可放心卸载；收尾 `emu kill`。
+- **normal 导航路径**（`ComposeActivity`，1920×1080 xhdpi；每步后 `sleep ≥1.2s`）：冷启动 → 更新弹窗（焦点在「更新」）→ `DPAD_LEFT`+`ENTER` 选「稍后」→ 首页焦点在当前分类 chip；`UP` → 顶栏「设置」chip，`RIGHT` → 「搜索」chip，`ENTER` → 搜索页（IME 自动弹出）；`DOWN` → 网格首卡，`ENTER` → 详情页。**从详情 `BACK` 返回后焦点恢复到卡片而非 chip**：再去顶栏要先 `UP` 回 chip 再 `UP`。多按一次 `BACK` 会退出到 Android TV 桌面，后续按键全部失效——每张截图后核对画面再继续。
+- **legacy 导航路径**（`MainActivity`）：冷启动 → 更新弹窗同样 `LEFT`+`ENTER`；首页焦点在当前分类 chip；`UP` → 「设置」chip → `ENTER` → 独立设置页；`DOWN` → 首卡 → `ENTER` → 详情；`BACK` 回首页后焦点在 chip。
+- 截图 `adb -s <serial> exec-out screencap -p > x.png`，拼左右对比 `~/.agents/bin/img-hstack <out> before.png after.png` 再 `sips --resampleWidth 1400`；正文与图片放同一目录，`gh pr edit <PR> --body-file body.md --attach './cmp/x.png#说明'`（建 PR 后补改后图也用 `edit --attach`），之后 `pr-evidence post --pr <PR>` 复核。
+
 ### 走查检查单（发现过真 bug 的项标 ★）
 
 - ★ 搜索页**空输入直接按确认键**：必须留在空态。回归过一次卡死骨架的 bug（pending 标记 + 空提交组合）。
@@ -118,6 +126,7 @@ adb -s "$SERIAL" shell getprop sys.boot_completed   # 轮询到 1
 - YouTube 源封面全部显示（走服务端缩略图代理）；播放走播放流中转，冷解析 25–30s 属正常。
 - B 站源播放（本地 WBI 解析链路）。
 - 离开播放页返回首页：焦点恢复到离开前的卡片。
+- legacy：「设置」进入独立设置页（5 分区），BACK 回首页焦点落「设置」chip；详情页播放按钮文案带清晰度（如「播放 · 流畅 360P」）且当前清晰度 chip 暗蓝高亮。
 
 ### OTA 自更新验证（发版后按需）
 
