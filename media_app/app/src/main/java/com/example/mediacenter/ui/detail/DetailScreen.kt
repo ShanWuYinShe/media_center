@@ -29,6 +29,7 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.key
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -121,6 +122,8 @@ fun DetailScreen(
         // 不会为背景再拉一次大图),并显式限制解码尺寸(640×360),避免与前景
         // 大图各自按全屏尺寸再解码一份(~8MB 位图)。
         val context = LocalContext.current
+    // 「从头播放」的清理+起播绑定页面生命周期:用户在清理完成前离开详情页则不再跳播放页。
+    val detailScope = rememberCoroutineScope()
         val backdropUrl = video.thumbnailUrl?.takeIf { it.isNotBlank() } ?: posterUrl
         val backdropModel = remember(backdropUrl, context) {
             ImageRequest.Builder(context)
@@ -435,14 +438,17 @@ fun DetailScreen(
                                 label = "从头播放",
                                 primary = false,
                                 onClick = {
-                                    // 清除断点与观看进度是 SP 写入,放应用级 IO 作用域(页面随即
-                                    // 跳走,rememberCoroutineScope 会被取消);记录清完再回主线程
-                                    // 起播,播放页异步读断点时不会又恢复旧进度。
-                                    BackgroundWork.scope.launch {
-                                        PlaybackPositionStore.remove(context, playbackStorageKey(video.id, currentPage))
-                                        PlaybackPositionStore.remove(context, video.id)
-                                        WatchHistory.resetProgress(context, video.id)
-                                        withContext(Dispatchers.Main) { onPlay(0, selectedQualityQn) }
+                                    // 清除断点与观看进度是 SP 写入,放 IO;记录清完再回主线程起播,
+                                    // 播放页异步读断点时不会又恢复旧进度。用页面级 scope:onPlay 在
+                                    // 导航前调用不受影响,而用户若在清理完成前按 BACK 离开,协程
+                                    // 取消、不会在别的页面上突然跳进播放页。
+                                    detailScope.launch {
+                                        withContext(Dispatchers.IO) {
+                                            PlaybackPositionStore.remove(context, playbackStorageKey(video.id, currentPage))
+                                            PlaybackPositionStore.remove(context, video.id)
+                                            WatchHistory.resetProgress(context, video.id)
+                                        }
+                                        onPlay(0, selectedQualityQn)
                                     }
                                 },
                                 modifier = Modifier

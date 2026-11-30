@@ -714,14 +714,20 @@ class HomeViewModel(
         return if (total > 0) loaded < total else loaded >= HomePageSize
     }
 
-    /** 超出容量时淘汰最久未刷新的分类(ConcurrentHashMap 的 key 顺序是随机的,不能按它淘汰)。 */
+    /**
+     * 超出容量时淘汰最久未刷新的分类(ConcurrentHashMap 的 key 顺序是随机的,不能按它淘汰)。
+     * timestamp 同时是 TTL 依据(命中不续期、过期才 SWR 刷新),不能在命中时刷新它,
+     * 否则屏上正在展示的分类可能恰是最旧的而被淘汰;这里显式跳过当前选中的分类。
+     */
     private fun trimCache() {
         val overflow = categoryCache.size - MaxCategoryCacheEntries
         if (overflow <= 0) return
-        categoryCache.entries
+        val current = _uiState.value.selectedTab
+        val candidates = categoryCache.entries
             .sortedBy { it.value.timestamp }
+            .filterNot { it.key == current }
             .take(overflow)
-            .forEach { categoryCache.remove(it.key) }
+        candidates.forEach { categoryCache.remove(it.key) }
     }
 
     fun selectProvider(provider: String) {
