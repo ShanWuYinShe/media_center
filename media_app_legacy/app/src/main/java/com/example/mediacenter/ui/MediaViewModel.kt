@@ -105,7 +105,7 @@ data class ResumeInfo(
  *
  * 用法与 [runCatching] 完全一致,只是更安全。
  */
-private inline fun <T> runCatchingCancellable(block: () -> T): Result<T> {
+internal inline fun <T> runCatchingCancellable(block: () -> T): Result<T> {
     return try {
         Result.success(block())
     } catch (e: CancellationException) {
@@ -167,7 +167,9 @@ class MediaViewModel(private val repository: MediaRepositoryApi) : ViewModel() {
     // 就清零,否则“就绪即失败”的流会绕过上限陷入无限恢复循环。
     private var playbackRecoveryAttempts = 0
     private var playbackSession = 0L
-    // 当前已缓存的播放清晰度 qn,选不同清晰度时需重新请求。
+    // 当前实际播放流的清晰度 qn(与 state.playing?.qn 同步):详情页 play() 与自动恢复
+    // recoverPlayback 据此判断是否需要重新解析;播放页切档的「同档早退」不读本字段,
+    // 直接对比实际播放流(见 switchQuality),避免经 ↓ 切视频/切页/自动恢复后陈旧值误判。
     private var currentPlaybackQn: Int = 0
 
     // 分类级内存缓存:再次进入已加载过的分类时,立即展示缓存内容,不再清空列表、
@@ -342,7 +344,11 @@ class MediaViewModel(private val repository: MediaRepositoryApi) : ViewModel() {
             return
         }
         if (categoryId == HomeContinueTabId) {
-            mutableState.update { it.copy(query = "", error = null) }
+            // 先清掉面板里的搜索命中并进入 loading,再在 IO 读完观看历史落 items;旧实现保留旧 items,
+            // 面板关闭到历史读完成之间首页会闪一帧搜索结果。
+            mutableState.update {
+                it.copy(query = "", items = emptyList(), loading = true, error = null)
+            }
             loadContinueTab()
             return
         }
@@ -460,7 +466,6 @@ class MediaViewModel(private val repository: MediaRepositoryApi) : ViewModel() {
         val pages = current.currentPages
         val totalPages = pages?.totalPages ?: 0
         val currentPage = pages?.currentPage ?: 0
-        val pageDurationSeconds = pages?.currentPageDurationSeconds ?: details.durationSeconds ?: 0L
         resumeInfoJob?.cancel()
         resumeInfoJob = viewModelScope.launch {
             val info = withContext(Dispatchers.IO) {
@@ -470,6 +475,11 @@ class MediaViewModel(private val repository: MediaRepositoryApi) : ViewModel() {
                 } else {
                     currentPage
                 }
+                // 断点「距结尾不足 15s 视为看完」必须按**目标页**时长判定:多P视频上次看到第 N 页时,
+                // 用首页时长去比第 N 页的位置会误判为看完/没看完。优先取目标页时长,取不到再回退
+                // 详情总时长(单P或分页时长缺失)。
+                val pageDurationSeconds = pages?.pageDurations?.getOrNull(targetPage)
+                    ?: details.durationSeconds ?: 0L
                 ResumeInfo(
                     videoId = details.id,
                     page = targetPage,
@@ -1149,6 +1159,7 @@ class MediaViewModel(private val repository: MediaRepositoryApi) : ViewModel() {
             val match = cached.firstOrNull { it.id == stream.id }
                 ?: cached.firstOrNull { it.label == stream.label }
             if (match != null) {
+                currentPlaybackQn = match.qn
                 mutableState.update {
                     it.copy(playing = match, playingVideo = video, errorIsQualitySwitch = false, failedQualityQn = 0)
                 }
@@ -1179,6 +1190,8 @@ class MediaViewModel(private val repository: MediaRepositoryApi) : ViewModel() {
                                 failedQualityQn = 0,
                             )
                         } else {
+                            // 与实际写入 playing 的流同步。
+                            currentPlaybackQn = freshStream.qn
                             state.copy(
                                 loading = false,
                                 errorIsQualitySwitch = false,
@@ -1209,9 +1222,12 @@ class MediaViewModel(private val repository: MediaRepositoryApi) : ViewModel() {
 
     // 切换到指定清晰度后播放，重新请求 playurl 获取该清晰度的 durl。
     private fun switchQuality(selected: VideoDetails, stream: PlaybackOption, video: VideoSummary?) {
-        if (stream.qn > 0 && stream.qn == currentPlaybackQn) {
-            // 同档无需重新解析(直接复用当前流);详情页/播放页同档再点一次只会白等 5~15s。
-            AppLog.i("Playback", "switchQuality ignored: same qn ${stream.qn}")
+        // 同档早退必须对比**实际播放流**:currentPlaybackQn 只在部分路径赋值,经 ↓ 切视频/
+        // 多P切页/自动恢复后已是陈旧值,旧实现据此早退会让用户选同 qn 被静默忽略且无反馈。
+        val playingQn = mutableState.value.playing?.qn ?: 0
+        if (stream.qn > 0 && stream.qn == playingQn) {
+            // 同档无需重新解析(直接复用当前流);播放页同档再点一次只会白等 5~15s。
+            AppLog.i("Playback", "switchQuality ignored: same qn ${stream.qn} (playing qn=$playingQn)")
             return
         }
         detailsJob?.cancel()
@@ -1229,7 +1245,6 @@ class MediaViewModel(private val repository: MediaRepositoryApi) : ViewModel() {
             }
             runCatchingCancellable { repository.playbackOptions(selected, stream.qn) }
                 .onSuccess { result ->
-                    currentPlaybackQn = stream.qn
                     // 优先按 qn 精确匹配目标档:YouTube 解析返回全档(降序),合成 id
                     // (quality-<qn>)/label 都对不上,旧实现回落到 firstOrNull()=最高档,
                     // 用户选 480P 却被静默切到 2160P。B 站单档流再按 id/label 兜底。
@@ -1237,6 +1252,8 @@ class MediaViewModel(private val repository: MediaRepositoryApi) : ViewModel() {
                         ?: result.options.firstOrNull { it.id == stream.id }
                         ?: result.options.firstOrNull { it.label == stream.label }
                         ?: result.options.firstOrNull()
+                    // 与实际写入 playing 的流同步,而非目标 qn(兜底匹配时 fresh.qn 可能不等于 stream.qn)。
+                    currentPlaybackQn = fresh?.qn ?: 0
                     mutableState.update { state ->
                         if (state.selected?.id != selected.id) return@update state
                         state.copy(
@@ -1422,6 +1439,9 @@ class MediaViewModel(private val repository: MediaRepositoryApi) : ViewModel() {
                                 error = fallbackMessage,
                             )
                         } else {
+                            // 最终尝试会切到下一档/回绕首档:同步实际写入 playing 的 qn,
+                            // 否则下一次自动恢复仍按旧档重新解析。
+                            currentPlaybackQn = candidate.qn
                             state.copy(
                                 loading = false,
                                 recoveringPlayback = false,
@@ -1567,6 +1587,8 @@ class MediaViewModel(private val repository: MediaRepositoryApi) : ViewModel() {
             runCatchingCancellable { repository.resolvePagePlayback(bvid, pageIndex) }
                 .onSuccess { options ->
                     val option = options.firstOrNull()
+                    // 与实际写入 playing 的流同步(多P切页后档位可能与上一页不同)。
+                    currentPlaybackQn = option?.qn ?: 0
                     mutableState.update { state ->
                         if (state.selected?.id != bvid) return@update state
                         state.copy(
@@ -1615,6 +1637,8 @@ class MediaViewModel(private val repository: MediaRepositoryApi) : ViewModel() {
                 .onSuccess { (details, pages, qualities) ->
                     if (session != playbackSession) return@onSuccess
                     val option = details.playbackOptions.firstOrNull()
+                    // 与实际写入 playing 的流同步(↓/自动续播换了视频,旧 qn 已失效)。
+                    currentPlaybackQn = option?.qn ?: 0
                     if (option == null) {
                         AppLog.w("Playback", "video ${details.id} has no playable option")
                         mutableState.update {

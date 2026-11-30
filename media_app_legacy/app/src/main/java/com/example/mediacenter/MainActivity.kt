@@ -40,6 +40,7 @@ import com.example.mediacenter.update.AppUpdateManager
 import com.example.mediacenter.update.UpdateCheckResult
 import com.example.mediacenter.update.UpdateDownloadResult
 import java.io.File
+import java.util.Collections
 import java.util.WeakHashMap
 import kotlinx.coroutines.launch
 import com.example.mediacenter.ui.home.clearHomeVideoList
@@ -50,6 +51,7 @@ import com.example.mediacenter.ui.home.renderHome
 import com.example.mediacenter.ui.closeSearchPanel
 import com.example.mediacenter.ui.homeDefaultCategoryTarget
 import com.example.mediacenter.ui.updatePlayerErrorOverlay
+import com.example.mediacenter.ui.PlayerErrorOverlayKey
 import com.example.mediacenter.ui.updatePlayerRetryOverlay
 import com.example.mediacenter.ui.details.renderDetails
 import com.example.mediacenter.ui.player.renderPlayer
@@ -98,9 +100,6 @@ class MainActivity : ComponentActivity() {
     // API 19~23 没有 registerDefaultNetworkCallback:用 CONNECTIVITY_ACTION 动态广播兜底,
     // onDestroy 时注销(与 networkCallback 同一套守卫)。
     internal var connectivityReceiver: BroadcastReceiver? = null
-    // 与 currentState.playing?.id 不同：该字段在 renderPlayer 开始时就固定，
-    // 不受后续 playNext 等高线状态变化影响，确保 releasePlayer 时存对键。
-    internal var currentPlayerOptionId: String? = null
     // 播放页画面旋转。TV 本身不能像手机一样物理转屏,所以对“竖向编码但需要横看”的视频
     // 旋转播放器画面本身。自动恢复重建同一视频时保持手动选择;换视频后重新自动检测。
     internal var playerRotationVideoId: String? = null
@@ -135,6 +134,12 @@ class MainActivity : ComponentActivity() {
     // 当前重试遮罩的文案:切清晰度/重试共用同一遮罩,文案变化时重建提示。
     internal var playerRetryOverlayMessage: String? = null
     internal var playerErrorOverlay: View? = null
+    // 当前错误遮罩对应的文案/标题/透明度(见 updatePlayerErrorOverlay):变化时重建。
+    internal var playerErrorOverlayKey: PlayerErrorOverlayKey? = null
+    // 设置页创建的 Dialog(二次确认/日志阅读):onDestroy 统一 dismiss,避免 WindowLeaked。
+    // 弱引用集合:用户已正常关闭的弹窗不被 Activity 长期持有。
+    internal val settingsDialogs: MutableSet<android.app.Dialog> =
+        Collections.newSetFromMap(WeakHashMap<android.app.Dialog, Boolean>())
     // 切清晰度重建播放器前捕获的精确播放位置(-1 表示无):新流 prepare 时直接 seek,
     // 旧实现按旧 option id 保存进度、新 key 读取=0,切档后从 0:00 重播。
     internal var pendingPlaybackSeekPosition: Long = -1L
@@ -357,8 +362,18 @@ class MainActivity : ComponentActivity() {
         // 从系统设置/通知侧栏返回时窗口焦点被系统拿走，播放页的 screen
         // 不会重建；这里重新拿回焦点，否则遥控器整个播放页无响应。
         if (currentState.playing != null) playerScreen?.requestFocus()
-        // 不再在 onResume 自动重新 launch 安装器:旧实现每次从权限设置/安装器返回都再拉一次,
-        // 权限未开启时会无限跳系统设置。现在只在用户主动点「立即安装」时走 handleInstallLaunch。
+        // 从「安装未知应用」权限页授权返回:有待安装包且权限已真正开启时,自动续走安装,
+        // 用户不必再点一次「立即安装」。严格条件化,不会循环跳系统设置:
+        //   - installPermissionRequested:本包确实经历过一次权限引导(用户主动点过安装);
+        //   - canInstallPackages():AppUpdateManager 封装 API≥26 直接 true / 否则 canRequestPackageInstalls,
+        //     未授权时为 false → 直接 return,不再 launch,也就不会再弹权限页。
+        val apk = pendingUpdateApk
+        if (apk != null && installPermissionRequested && appUpdateManager.canInstallPackages()) {
+            AppLog.i("Update", "install permission granted, resume install on onResume")
+            lifecycleScope.launch {
+                handleInstallLaunch(appUpdateManager.launchInstaller(apk), apk)
+            }
+        }
     }
 
     override fun onStop() {
@@ -390,6 +405,9 @@ class MainActivity : ComponentActivity() {
         // 下载进度弹窗挂在 Activity 窗口上:随 Activity 销毁关闭,避免 WindowLeaked。
         updateDownloadDialog?.dismiss()
         updateDownloadDialog = null
+        // 设置页弹窗同理(二次确认/日志阅读),统一关闭后清空引用。
+        settingsDialogs.forEach { runCatching { it.dismiss() } }
+        settingsDialogs.clear()
         updateCheckRunnable?.let { root.removeCallbacks(it) }
         updateCheckRunnable = null
         // 注销安装结果广播 + 移除超时兜底,避免 receiver 泄漏到进程结束(幂等)。
@@ -411,6 +429,14 @@ class MainActivity : ComponentActivity() {
         if (renderedState == state && renderedSearchVisible == searchVisible &&
             renderedSettingsVisible == settingsVisible
         ) {
+            return
+        }
+        // 设置页已在屏上:任何 StateFlow 变化(清历史回填、首页 loading、搜索/观看历史刷新等)
+        // 都不再整页重建。旧实现每次都 renderSettings(),导致焦点跳回「返回」、say() 反馈丢失、
+        // 重复请求 /health 与主线程扫缓存。设置页不依赖网格字段,各 action 的回填自行更新 View;
+        // 关闭设置页时 closeSettings 置 settingsVisible=false 并 invalidateUi,下次自然走首页重建。
+        if (settingsVisible && renderedSettingsVisible && state.playing == null && state.selected == null) {
+            renderedState = state
             return
         }
         val previousState = renderedState

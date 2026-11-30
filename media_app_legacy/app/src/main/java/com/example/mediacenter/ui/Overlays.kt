@@ -25,10 +25,18 @@ import com.example.mediacenter.ui.home.cancelPendingCategorySelect
 import com.example.mediacenter.ui.theme.HomeFocusTarget
 import com.example.mediacenter.ui.views.WarningGlyphView
 
+/** 当前错误遮罩对应的文案/标题/透明度:变化时先移除再重建,避免遮罩内容过期。 */
+internal data class PlayerErrorOverlayKey(
+    val error: String,
+    val title: String,
+    val translucent: Boolean,
+)
+
 internal fun MainActivity.setContent(view: View) {
     root.removeAllViews()
     playerRetryOverlay = null
     playerErrorOverlay = null
+    playerErrorOverlayKey = null
     root.addView(view, frameMatch())
 }
 
@@ -73,9 +81,16 @@ internal fun MainActivity.updatePlayerErrorOverlay(
     if (error == null) {
         playerErrorOverlay?.let { root.removeView(it) }
         playerErrorOverlay = null
+        playerErrorOverlayKey = null
         return
     }
-        if (playerErrorOverlay != null) return
+    // 遮罩已存在时只有在「文案/标题/透明度」都未变才复用;旧实现一律早退,
+        // 切档失败 → 自动恢复再失败的第二次错误换了文案,遮罩仍停留在旧标题/旧重试语义。
+        val key = PlayerErrorOverlayKey(error, title, translucent)
+        if (playerErrorOverlay != null && playerErrorOverlayKey == key) return
+        playerErrorOverlay?.let { root.removeView(it) }
+        playerErrorOverlay = null
+        playerErrorOverlayKey = key
         val card = LinearLayout(this).apply {
             gravity = Gravity.CENTER_HORIZONTAL
             orientation = LinearLayout.VERTICAL

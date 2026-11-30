@@ -32,6 +32,7 @@ import com.example.mediacenter.log.AppLog
 import com.example.mediacenter.ui.config.containsHeader
 import com.example.mediacenter.data.PlaybackOption
 import com.example.mediacenter.data.PlaybackPositionStore
+import com.example.mediacenter.data.playbackStorageKey
 import com.example.mediacenter.data.VideoSummary
 import com.example.mediacenter.data.WatchEntry
 import com.example.mediacenter.ui.MediaUiState
@@ -129,11 +130,9 @@ internal fun MainActivity.renderPlayer(state: MediaUiState) {
         // 起播优先:取消仍在进行的首段预取,避免与播放器抢带宽
         // (已落盘的缓存 span 保留并继续被播放命中)。
         LegacyPlaybackMediaCache.cancelPrefetches()
-        // 先释放旧播放器，此时 currentPlayerOptionId 仍是旧值，
-        // releasePlayer 会用旧 id 正确保存当前进度。
+        // 先释放旧播放器:releasePlayer 按释放前捕获的 currentPosition 与当前 state
+        // (playingVideo/currentPages)保存进度,必须在换流前调用。
         releasePlayer()
-        // 更新为当前流的 id，后续加载和保存进度都使用此键。
-        currentPlayerOptionId = stream.id
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         // 在 prepare 之前加载上次保存的位置并一次 seek 到位，避免在 STATE_READY
         // 回调中 seek 导致 seek→buffer→ready→seek 的死循环。
@@ -204,10 +203,15 @@ internal fun MainActivity.renderPlayer(state: MediaUiState) {
                             Player.STATE_ENDED -> {
                                 AppLog.i("Player", "stream ${stream.id} ENDED -> playNext")
                                 cancelPlaybackStabilityReset()
-                                // 本集播放完成:清掉该视频(含所有分P)的断点,下次进入不再从片尾续播。
-                                // PlaybackPositionStore 是唯一事实源,按 videoId 整体移除。
+                                // 本集播放完成:只清**当前页**的断点,下次进入不再从片尾续播。
+                                // 多P视频按 videoId 整体移除会把其它分页尚未看完的断点一并清掉;
+                                // PlaybackPositionStore.remove 对传入的 "videoId#pN" key 只精确匹配该页
+                                // (仅裸 videoId 才会连带移除所有分P)。
                                 state.playingVideo?.let { video ->
-                                    PlaybackPositionStore.remove(this@renderPlayer, video.id)
+                                    PlaybackPositionStore.remove(
+                                        this@renderPlayer,
+                                        playbackStorageKey(video.id, currentState.currentPages?.currentPage ?: 0),
+                                    )
                                 }
                                 viewModel.playNext()
                             }
