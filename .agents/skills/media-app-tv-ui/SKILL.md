@@ -25,7 +25,10 @@ description: media_app TV 界面专属设计约定：Apple TV 视觉基线、焦
 
 - 分类标签来自 `HomeCategoryTabs`（`LazyRow` + `TvChip`）：焦点落上去 120ms 后自动 `selectTab`，快速划过不请求；当前标签用 `selected`（暗蓝），焦点态仍用 Apple Blue + 近白外框。首屏焦点落在当前分类标签，`HomeViewModel.consumeInitialFocus()` 只处理一次；标签 DOWN 指向网格首卡，首卡 UP 回当前标签。
 - 首页一次只加载一个分类：`HomeViewModel` 按 provider+分类缓存第一页 10 分钟，切换分类命中缓存秒开；分页由 `PagedVideoGrid` 滚动触发。不要在首页预取全部分类——YouTube 分类是服务端实时 ytsearch，预取会成倍拉长首屏。
-- 「继续观看」是第一个伪分类（`HomeContinueTabId`），数据来自本地 `WatchHistory`，不请求网络；卡片带进度条，点击直达上次分页。历史为空时显示空态并提示看过的视频会出现在这里。
+- 「继续观看」是第一个伪分类（`HomeContinueTabId`），数据来自本地 `WatchHistory`，不请求网络；卡片带进度条，点击直达上次分页。历史为空时显示空态并提示看过的视频会出现在这里；有记录时标题行补「按 MENU 键管理记录」提示（MENU 打开管理弹窗，页面无其它入口）。
+- **列表内动作 chips 必须用稳定 key**（`key(label)` + 专属 `FocusRequester`）：详情页「上一集/下一集/查看全部」随当前集增减，按位置复用组合会让焦点落到文案已变的 chip 上（第 1 集按「下一集」后同一个 slot 变成「上一集」）。同语义 chip 消失时焦点退到始终存在的项。
+- `EmptyStateView`/`ErrorView` 的动作按钮 `widthIn(max = 360.dp)`：`TvActionButton` 的 Text 是 `fillMaxWidth()`，不加限宽会撑满整屏贴边（实拍「浏览推荐」从屏幕左缘贯到右缘）。同理详情页播放按钮用固定 `width(320.dp)`，不要 `widthIn(min)`（会撑满右栏）。
+- 搜索页输入框 DOWN 的目标必须与结果区渲染分支一一对应（骨架/加载态 → `resultsFocus` 容器，且容器在 `isSearching` 时也 `focusable`），所有 `requestFocus()` 包 `runCatching`——目标未挂载时抛 `IllegalStateException` 会直接崩溃。
 - 空内容用 `EmptyStateView`（中性灰），**只有真实错误才用红色 `ErrorView`**；分类加载失败给重试。
 - 分类/搜索统一用 `PagedVideoGrid`（`GridCells.Adaptive(240.dp)`，1080p TV 稳定 3 列、16:10 卡片、loading/重试 footer、焦点恢复），不要在页面里重复实现。
 - 首页卡片标题 20sp、时长 15sp；页面分类标题用 `titleLarge` 22sp，数量用 `bodyLarge` 18sp。10ft 下不靠 14sp 以下的小字承载主信息。
@@ -53,14 +56,18 @@ description: media_app TV 界面专属设计约定：Apple TV 视觉基线、焦
 - `media_app_legacy` 是 **API 19 原生 View/RecyclerView** 变体，不能引入 Compose（minSdk 21）或 Coil 2.x；新版视觉/交互要以同样的 tokens（#111 背景、CardGray、AppleBlue #007AFF、FocusBorder #E5E5EA）、带文字的操作胶囊、蓝色主按钮在旧技术栈里复刻。
 - 首页同样只有顶部分类标签 + 单分类网格：固定 3 列 16:10 大卡片，卡片标题 20sp；**没有 Hero、时长筛选行、「查看全部」入口**。分类 chip 聚焦即切换；首次进入必须把焦点落在当前分类 chip（等真实分类到达后再标记完成，不能把 `__no_category__` 占位 chip 当成完成）。
 - 详情页/播放页同样提供可见的「返回」文字入口；播放页中央状态图标由 `PlayPauseGlyphView` 自绘（暂停 ▶ / 播放 ❚❚），不要用 Unicode 字形。
-- 详情页与新版同一语义：解析完成后展示带时长/清晰度的播放按钮、清晰度 chips 与多 P 选集；解析期间用可聚焦的「正在解析播放地址…」胶囊提示（按 OK 重试），不要再叠一个居中加载遮罩（两段文字会重叠）。
+- 详情页与新版同一语义：解析完成后播放按钮文案「播放 · <清晰度 label>」/「继续播放 · <清晰度 label>」（不带时长，时长在 meta 行），清晰度 chips 用 `effectiveQn = selectedQualityQn ?: option.qn` 高亮当前档（单档也要高亮），点同档不重解析；多 P 选集同 normal。解析期间用可聚焦的「正在解析播放地址…」胶囊提示（按 OK 重试），不要再叠一个居中加载遮罩（两段文字会重叠）。
 - 播放页按键与新版一致：←/→ seek 10s（长按连续）、↑/↓ 直接切上一/下一集（不再双击确认）、OK 播放/暂停、MENU 切清晰度；控制层只在 `STATE_READY` 时自动隐藏，缓冲时保持可见。
 - Legacy 的 provider 选择、YouTube 分类与焦点目标（Category/Provider/Settings/Search/Video）应与新版保持同一产品语义；旧设备低内存约束下不要为了“像新版”引入大图预加载/复杂动画。
+- **Legacy 描边不做 2 倍补偿**：`rounded()`/`roundedVisibleStroke()` 的 stroke 参数就是真实可见厚度——AOSP `GradientDrawable.draw` 自 API 1 起按 `strokeWidth * 0.5f` 内缩绘制，描边完整落在 view bounds 内不会被裁；旧实现按 2 倍画导致所有边框是设计值的 2 倍。焦点描边直接传 token：按钮 2dp（`focusedPillBackground`）、卡片 3dp（`videoGrid`）；玻璃边框 1dp。
+- **Legacy 选中态**用 `Colors.APPLE_BLUE_DARK`（#0040CC，与 normal `AppleBlueDark` 同值）实底 + `TEXT_PRIMARY` 白字，不用「灰底 + 蓝描边 + 蓝字」。
+- **Legacy「设置」是独立设置页**（`ui/settings/SettingsScreen.kt`，ScrollView + LinearLayout，关于/网络加速/版本更新/数据/诊断 5 分区，与 normal `SettingsScreen` 同语义），不再是诊断弹窗；系统诊断行（API/厂商/型号/TLS/内存）放进「诊断」分区。两端的破坏性操作（清记录/清缓存/清日志）都要二次确认弹窗，且**确认弹窗默认焦点在「取消」**。
+- **两端定值**（改动任一端必须同步另一端）：顶栏/分类 chip 高 48dp；品牌字标 26sp（normal `headlineSmall`）；页面分类标题 `titleLarge` 22sp + 计数 `bodyLarge` 18sp；卡片时长徽章右上角黑底 15sp；播放页片名 32sp / 集数与清晰度 22sp / 时间 19sp；长按 OK 打开选项弹窗 550ms；恢复播放后 ❚❚ 显示 800ms 淡出；缓冲态隐藏中央 ❚❚ 只留转圈；分类 chip 聚焦防抖 120ms；↑/↓ 与 MEDIA_PREVIOUS/NEXT 切集节流 700ms；HTTP callTimeout 20s。legacy 保留的技术栈差异：`MAX_INITIAL_QUALITY_QN=720`、优选 IP 测速 3s 超时。
 
 ## 组件与分层
 
 - 通用控件只在 `ui/components/` 实现：`TvActionButton`（页面动作）、`TvChip`（可选/动作胶囊）、`TvDialogButton`（弹窗）、`TvIconButton`、`PagedVideoGrid`、`VideoCard`、`EmptyStateView`/`ErrorView`。页面不要再重复 Button 的 shape/border/scale/colors。
 - **tv-material Button 内容不自动居中**：库内 Button 的内容 Row 是 wrap-content、由 Surface 的 Box 按 TopStart 摆放（见 tv-material `ButtonImpl`/`SurfaceImpl`），按钮被 `fillMaxWidth`/`widthIn(min)` 撑宽后文字会贴左。规则：全宽按钮让内容自己 `fillMaxWidth()` 再居中（`TvActionButton` 的 Text），弹窗动作按钮用 `TvDialogButton`（内部按 96dp 最小宽居中；纵向铺满时传 `fillWidth = true`），列表类弹窗行（provider/选集）用固定前导槽 + `fillMaxWidth` 文本保证各行左边缘对齐；不要直接用 tv `Button` 塞裸 `Text`。
-- ViewModel 依赖 `MediaRepositoryApi` 接口（单测注入 fake），不直接依赖具体 `MediaRepository`；磁盘历史读写走 IO 调度器（`HomeViewModel.refreshWatchHistory/registerPlayed`）。
+- ViewModel 依赖 `MediaRepositoryApi` 接口（单测注入 fake），不直接依赖具体 `MediaRepository`；磁盘历史读写走 IO 调度器（`HomeViewModel.refreshWatchHistory/removeWatchHistory`、详情页 `WatchHistory.entries` 在 `LaunchedEffect` 内 `withContext(IO)`），页面与 VM 的主线程路径不做 SharedPreferences/JSON。
 - HTTP 统一用 `data/HttpCall.kt` 的 `Call.await()`，响应体读取放在 IO；不要在页面/VM 手写 OkHttp callback。
 - Player 的 controller 连接（重试/释放幂等）在 `PlayerControllerConnection.kt`，音频焦点在 `PlayerAudioFocus.kt`；`PlayerContent` 只编排播放/控制条，不要继续膨胀。
