@@ -2,7 +2,7 @@
 
  本目录（`vod_extractor/`）是 `media_center` 仓库的普通子目录，非独立仓库；部署编排在本仓库 `deploy/` 内自洽。与 workwork 的部署关系见根 [AGENTS.md](../AGENTS.md)。
 
-内部点播解析服务：Python stdlib HTTP server + yt-dlp。设计上在 Docker `internal_docker` 网络中供其它服务内网调用（不暴露公网端口）。
+内部点播解析服务：Python stdlib HTTP server + yt-dlp。设计上在 Docker `backend` 网络中供 `media_server` 内网调用（不暴露公网端口；nginx 不接该网络，不得直达本服务）。
 
 `media_server` 的 youtube 实时通道调用本服务：`POST /search`（yt-dlp `ytsearch` 实时搜索，无 Data API 配额）与 `POST /extract`（播放直链解析）；`GET /health` 供 compose 健康检查。调用方经 `MEDIA_SERVER_VOD_EXTRACTOR_URL` 寻址（compose 内 `http://vod_extractor:8790`）。
 

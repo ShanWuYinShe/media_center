@@ -41,19 +41,22 @@ APK 有 **normal + legacy 两个变体**：normal 源码即本目录；legacy �
 
 ## 发布后端上走查（TV 真机优先，无 TV 真机才用模拟器）
 
-发版（tag → CI → 自动部署）完成后、通知用户升级前，在 **TV 设备**上装**正式签名 APK**走一遍核心链路；有合格 TV 真机必须用真机，没有才退模拟器。v1.19.0/v1.19.1 两次走查各发现一个真 bug（空查询卡骨架、热词擦边），证明这一步不可省。
+发版（tag → CI → 自动部署）完成后、通知用户升级前，在 **TV 设备**上装**正式签名 APK**走一遍核心链路；有合格 TV 真机必须用真机，没有才退模拟器。CI 全绿只证明构建与单测通过，更新弹窗、焦点与播放链路仍必须在设备上实际跑通，这一步不可省。
 
 ### 设备选择（TV 真机优先）
 
 设备选择总则（四项合格条件、选中后固定 `-s <serial>`、记录设备信息、无合格设备时用模拟器并记录原因）见用户级 skill `android-emulator-debug`；本节只给 TV 客户端的判据与命令。
 
+命令约定：下文 `adb` 对 TV 真机指 Mac 本机 adb；对 Windows 原生 AVD 指 `win-adb`（`~/.local/bin/win-adb`，参数与 adb 相同，自动维护 SSH 隧道），按设备类型替换即可。
+
 先枚举，只有状态为 `device` 的才可用（`unauthorized`/`offline` 不算）：
 
 ```bash
-adb devices -l
+adb devices -l        # Mac：TV 真机
+win-adb devices -l    # Windows：TV AVD（emulator-*）
 ```
 
-再逐个核验形态与版本，都满足才算「合格 TV 真机」：
+再逐个核验形态与版本，都满足才算「合格 TV 真机」（AVD 换成 `win-adb`）：
 
 ```bash
 SERIAL=<serial>          # adb devices -l 第一列；TV 常走网络调试，形态为 <ip>:<port>
@@ -66,7 +69,7 @@ minSdk 以 `media_app/app/build.gradle.kts`、`media_app_legacy/app/build.gradle
 
 - **优先真机**：有合格 TV 真机就必须用真机，不要再起模拟器。
 - **普通手机真机不能替代 TV 形态项**：焦点/D-pad 导航、遥控器交互、Leanback 布局与遥控可操作性必须在 TV 设备上验证（`adb shell input keyevent` 只能发按键事件，验证不了遥控体验与 TV 形态）；手机真机只能覆盖与形态无关的项（APK 安装/启动、网络与解析链路、OTA 安装器流程），能否替代按当次走查项逐条判断，拿不准按「需 TV」处理。
-- **记录**：走查记录与 PR 证据写明设备型号 + 系统版本 + serial（模拟器写 AVD 名，取 `"$ANDROID_HOME/emulator/emulator" -list-avds`）。
+- **记录**：走查记录与 PR 证据写明设备型号 + 系统版本 + serial（Windows AVD 写 AVD 名，现查：`ssh liyou@192.168.2.3 '"C:\Users\liyou\dsh\android\sdk\emulator\emulator.exe" -list-avds'`）。
 - **真机数据安全**：OTA 自更新、卸载重装、换签名都会清应用数据，动用户日常机前先确认；只做只读核验时不安装/不卸载。
 
 ### 取 APK 与核对（防装错变体）
@@ -84,45 +87,49 @@ BT=$(ls "$ANDROID_HOME/build-tools" | sort -V | tail -1)
 
 ### 安装（真机直接装；无 TV 真机才起模拟器）
 
-选中设备后所有命令固定 `-s "$SERIAL"`：
+选中设备后所有命令固定 `-s "$SERIAL"`；Windows AVD 把 `adb` 换成 `win-adb`：
 
 ```bash
-SERIAL=<serial>          # TV 真机：adb devices -l 现查；模拟器：emulator-<端口>
+SERIAL=<serial>          # TV 真机：adb devices -l 现查；Windows AVD：win-adb devices -l 现查（emulator-*）
 adb -s "$SERIAL" install -r -t /tmp/app.apk
 adb -s "$SERIAL" shell dumpsys package com.example.mediacenter | grep versionName
 adb -s "$SERIAL" shell am start -W -n com.example.mediacenter/.ComposeActivity   # legacy 用 .MainActivity
 ```
 
-无合格 TV 真机时才起模拟器（fallback；AVD 名用 `"$ANDROID_HOME/emulator/emulator" -list-avds` 现查，不要写死）：
+无合格 TV 真机时才起模拟器。TV AVD 在 **Windows 原生**运行（`MediaCenterTV`），Mac 只作为 adb 客户端：
 
 ```bash
-"$ANDROID_HOME/emulator/emulator" -avd <AVD> -no-window -no-audio -no-boot-anim -no-snapshot-save &
-# 只认 emulator-*：无 TV 真机时手机仍可能连着，不能按「第一个 device」取
+# 1) Windows 侧启动（interactive 计划任务，需 liyou 保持 Windows 登录；断开 SSH 也不停）
+ssh liyou@192.168.2.3 'schtasks /Run /TN AndroidEmulatorMediaCenter'
+
+# 2) Mac 侧用 win-adb 等设备；只认 emulator-*，不能按「第一个 device」取
 SERIAL=
 until [ -n "$SERIAL" ]; do
-  SERIAL=$(adb devices | awk 'NR>1 && $2=="device" && $1 ~ /^emulator-/{print $1; exit}')
+  SERIAL=$(win-adb devices | awk 'NR>1 && $2=="device" && $1 ~ /^emulator-/{print $1; exit}')
   [ -n "$SERIAL" ] || sleep 1
 done
-adb -s "$SERIAL" wait-for-device   # 只表示 adbd 就绪，不等于系统可用
-adb -s "$SERIAL" shell getprop sys.boot_completed   # 轮询到 1
+win-adb -s "$SERIAL" wait-for-device   # 只表示 adbd 就绪，不等于系统可用
+win-adb -s "$SERIAL" shell getprop sys.boot_completed   # 轮询到 1
 ```
+
+启动脚本已带 `-no-window -no-audio -no-boot-anim -no-snapshot`；AVD 名以 Windows 侧 `emulator.exe -list-avds` 现查为准，不要写死。停止必须用 Windows adb（见「判定与收尾」）。
 
 模拟器只作为 fallback：其渲染、性能、输入设备与真机不同，**模拟器专属限制不得当作真机结论，真机结论也不得套用模拟器坐标/性能**；走查记录写明「无 TV 真机的原因 + AVD 名」。
 
 ### Before/After 截图取证（UI 改动 PR 必带，见 github-ci-flow「UI / 交互类改动」）
 
 - **APK 来源**：改前 = main HEAD 的 CI 产物（`gh run list --workflow=ci.yml --branch main --limit 1 --json databaseId,headSha` → `gh run download <run_id> -n ci-apks-<run_id>`，内含 `media-app-normal-ci.apk` / `media-app-legacy-ci.apk`，release 构建 + 临时 debug 签名，versionCode 为 `0.1.0-dev`=1000）；改后 = 本 PR 的 CI 产物。两端同包名 `com.example.mediacenter`，**切换变体或换 APK 必须先 `adb uninstall`**（CI 临时 debug 签名每个 runner 不同，`install -r` 会报 `INSTALL_FAILED_UPDATE_INCOMPATIBLE`；模拟器里若装过正式版还会报 `INSTALL_FAILED_VERSION_DOWNGRADE`）。
-- **模拟器已有正式版时的处置**：`MediaCenterTV` AVD 快照里通常装着线上版本（versionCode 远大于 1000），用 `-no-snapshot-save` 启动后 `uninstall` 不会写回用户快照，可放心卸载；收尾 `emu kill`。
+- **Windows AVD 已有正式版时的处置**：`MediaCenterTV` 里通常装着线上版本（versionCode 高于 CI 产物的 `0.1.0-dev`），换装 CI 的 debug 签名包前需 `win-adb -s <serial> uninstall com.example.mediacenter`（会清该 AVD 的应用数据）；启动脚本的 `-no-snapshot` 只避免读写快照，`userdata` 变更仍会保留。收尾用 Windows adb `emu kill`。
 - **normal 导航路径**（`ComposeActivity`，1920×1080 xhdpi；每步后 `sleep ≥1.2s`）：冷启动 → 更新弹窗（焦点在「更新」）→ `DPAD_LEFT`+`ENTER` 选「稍后」→ 首页焦点在当前分类 chip；`UP` → 顶栏「设置」chip，`RIGHT` → 「搜索」chip，`ENTER` → 搜索页（IME 自动弹出）；`DOWN` → 网格首卡，`ENTER` → 详情页。**从详情 `BACK` 返回后焦点恢复到卡片而非 chip**：再去顶栏要先 `UP` 回 chip 再 `UP`。多按一次 `BACK` 会退出到 Android TV 桌面，后续按键全部失效——每张截图后核对画面再继续。
 - **legacy 导航路径**（`MainActivity`）：冷启动 → 更新弹窗同样 `LEFT`+`ENTER`；首页焦点在当前分类 chip；`UP` → 「设置」chip → `ENTER` → 独立设置页；`DOWN` → 首卡 → `ENTER` → 详情；`BACK` 回首页后焦点在 chip。
-- 截图 `adb -s <serial> exec-out screencap -p > x.png`，拼左右对比 `~/.agents/bin/img-hstack <out> before.png after.png` 再 `sips --resampleWidth 1400`；正文与图片放同一目录，`gh pr edit <PR> --body-file body.md --attach './cmp/x.png#说明'`（建 PR 后补改后图也用 `edit --attach`），之后 `pr-evidence post --pr <PR>` 复核。
+- 截图：真机用 `adb -s <serial> exec-out screencap -p > x.png`，Windows AVD 用 `win-adb -s <serial> exec-out screencap -p > x.png`；拼左右对比 `~/.agents/bin/img-hstack <out> before.png after.png` 再 `sips --resampleWidth 1400`；正文与图片放同一目录，`gh pr edit <PR> --body-file body.md --attach './cmp/x.png#说明'`（建 PR 后补改后图也用 `edit --attach`），之后 `pr-evidence post --pr <PR>` 复核。
 
 ### 走查检查单（发现过真 bug 的项标 ★）
 
 - ★ 搜索页**空输入直接按确认键**：必须留在空态。回归过一次卡死骨架的 bug（pending 标记 + 空提交组合）。
 - ★ 搜索热词点选出结果：确认热词内容与当前搜索语义匹配（B 站已改全站搜索，热词须家庭友好，见 media_app AGENTS.md）。
 - ★ 首页分类标签按 **UP**：焦点应直接落顶栏「设置」（normal 与 legacy 都修过 UP 被吞的问题）。
-- ★ **视频播放抽查必须随机、不固定测试集**：每次走查看 B 站与 YouTube 两个源、跨多个分类随机点 6–10 个视频（分类/卡片位置随机，覆盖电影、电视剧、家庭剧场、红色经典、Dota 专区与 YouTube 音乐/科技/游戏/纪录片/电影/学习），逐个播放到出画面。固定点某几个高频视频会漏掉"个别视频加载失败"（v1.19.3 随机抽查 456 部电影，发现 39 部源站已删/不可见——这些在 App 里都表现为加载失败）。
+- ★ **视频播放抽查必须随机、不固定测试集**：每次走查看 B 站与 YouTube 两个源、跨多个分类随机点 6–10 个视频（分类/卡片位置随机，覆盖电影、电视剧、家庭剧场、红色经典、Dota 专区与 YouTube 音乐/科技/游戏/纪录片/电影/学习），逐个播放到出画面。固定点某几个高频视频会漏掉「个别视频加载失败」；源站删档/不可见在 App 里同样表现为加载失败，发现后按「抽查发现视频加载失败时的处置」清理 catalog。
 - YouTube 源封面全部显示（走服务端缩略图代理）；播放走播放流中转，冷解析 25–30s 属正常。
 - B 站源播放（本地 WBI 解析链路）。
 - 离开播放页返回首页：焦点恢复到离开前的卡片。
@@ -136,11 +143,12 @@ adb -s "$SERIAL" shell getprop sys.boot_completed   # 轮询到 1
 2. 点「更新」：正常路径是系统安装确认框（PackageInstaller），确认后版本更新、应用数据保留。
 3. 若 PackageInstaller session 被系统拒绝（部分镜像/系统策略返回 `STATUS_FAILURE`），App 自动回退 `ACTION_INSTALL_PACKAGE` 系统安装器；连回退都发不出去时弹「更新失败 + 原因 + 重试」。排查看日志 `MediaCenter.Update: install result: status=… message=…`。
 4. 需要在本机制造「已装版本 < 线上版本」以触发更新流程时：临时把对应变体的 `build.gradle.kts`（normal `media_app/app/`、legacy `media_app_legacy/app/`）的 versionCode/versionName 改成旧值构建 debug APK（**构建完立即还原，禁止提交**），验证后再用正式 APK 覆盖安装。两个变体共用同一 applicationId，切换变体验证前先 uninstall。
-5. 走查**更新流程 UI**（发现新版本/下载进度/后台下载）时不必真发新版本，也不要改 build.gradle，用本机 mock 更新服务即可：
-   - 宿主机起 HTTPS mock（`https://10.0.2.2:8443`，自签证书带 `IP:10.0.2.2` SAN；legacy 的 SoftFailTrustManager 接受、normal 不接受自签）；
-   - `/api/v1/*` 代理真实 `media.chaoset.com`（目录接口预热缓存，否则首页会卡「正在加载」十几秒，和更新流程混在一起无法判断）；只覆写 `/api/v1/app/update` 返回更大 versionCode 的清单，以及更新包下载地址按固定码率节流（如 320KB/s）——不节流时本地下载瞬完，截不到百分比中间态；
-   - APK 用 `-PMEDIA_SERVER_URL=https://10.0.2.2:8443/api/v1` 构建；改前/改后 APK 必须共用同一 mock、同一码率、同一更新包，才是同条件对比；
-   - 进度截图在同一条脚本里「按更新 → 固定间隔 `screencap`」，人工操作间隔会跨过整个下载窗口；走查结束杀掉 mock 进程。
+5. 走查**更新流程 UI**（发现新版本/下载进度/后台下载）时不必真发新版本，也不要改 build.gradle，用更新服务 mock 即可。**Windows AVD 的 `10.0.2.2` 是 Windows 回环，不是 Mac**，mock 必须起在 Windows 侧：
+   - 地址二选一：`https://10.0.2.2:8443`（自签证书 SAN 加 `IP:10.0.2.2`）；或先 `win-adb -s <serial> reverse tcp:8443 tcp:8443`，再用 `https://127.0.0.1:8443`（证书 SAN 加 `IP:127.0.0.1`；reverse 的宿主仍是 Windows，不能把 Mac 上的 mock 直接反代过去）。
+   - 自签证书只被 legacy 的 SoftFailTrustManager 接受，normal 不信任；normal 的更新流程用真实证书/真实发版验证，mock 走查只覆盖 legacy。
+   - `/api/v1/*` 代理真实 `media.chaoset.com`（目录接口预热缓存，否则首页会卡「正在加载」十几秒，和更新流程混在一起无法判断）；只覆写 `/api/v1/app/update` 返回更大 versionCode 的清单，以及更新包下载地址按固定码率节流（如 320KB/s）——不节流时本地下载瞬完，截不到百分比中间态。
+   - APK 用 `-PMEDIA_SERVER_URL=https://10.0.2.2:8443/api/v1` 构建（reverse 方案改 `https://127.0.0.1:8443/api/v1`）；改前/改后 APK 必须共用同一 mock、同一码率、同一更新包，才是同条件对比。
+   - 进度截图在同一条脚本里「按更新 → 固定间隔 `screencap`」，人工操作间隔会跨过整个下载窗口；走查结束在 Windows 侧杀掉 mock 进程。
 6. 跨版本原位升级前先核对两个 APK 证书一致：`apksigner verify --print-certs a.apk b.apk` 的 certificate SHA-256 必须相同；不同则只能卸载重装（应用数据会丢）。
 
 ### 抽查发现"视频加载失败"时的处置
@@ -163,4 +171,4 @@ python3 scripts/check-bilibili-catalog.py --output /tmp/catalog-check.json   # �
 
 - 「真的跑起来了」要**截图 + 前台 Activity + 进程 PID 三者交叉**（见 android-emulator-debug skill）。
 - 结果判定优先看 `Perf:` 日志链（resolve → controller connected → prepared → first frame），不是只看 UI。
-- 收尾：用过模拟器必须 `adb -s <serial> emu kill` 并在 `adb devices` 里确认该实例消失；真机不执行 `emu kill`，测试 APK 按需卸载（会清应用数据，先确认）；删除 /tmp 下的 APK 与截图。
+- 收尾：用过 Windows AVD 必须用 Windows adb `ssh liyou@192.168.2.3 '"C:\Users\liyou\dsh\android\sdk\platform-tools\adb.exe" -s <serial> emu kill'`（不要用 Mac 本机 `adb emu kill`：console token 在 Windows），并在 `win-adb devices` 里确认该实例消失；真机不执行 `emu kill`，测试 APK 按需卸载（会清应用数据，先确认）；删除 /tmp 下的 APK 与截图。
