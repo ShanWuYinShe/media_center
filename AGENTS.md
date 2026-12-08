@@ -27,11 +27,11 @@ App 只配置 `MEDIA_SERVER_URL` 一个服务端地址，不关心服务端部�
   - Go：`gofmt -l media_server/`（应无输出）+ `cd media_server && go build ./... && go vet ./...`（本机实测约 6s / 2s）。
   - Python：`python3 -m py_compile vod_extractor/server.py`（秒级）；本机未装 ruff 时交 CI（ruff 版本以 workflow 为准，现取：`grep -rn 'ruff' .github/workflows/`）。
   - Android：日常不跑 Gradle（`assembleDebug`/`assembleRelease`、单测、lint 均由 CI 执行）；APK 发版由 CI 在 tag 上构建（见「APK 发版（GitHub Actions）」）。
-  - **不跑**：`go test ./...`（全量/含 `-race`）、Gradle 构建与单测、`docker build`。
-- CI 覆盖（`.github/workflows/ci.yml`，`push: main` + `pull_request: main` + `workflow_dispatch`（GitHub 丢失 push 事件时用 `gh workflow run ci.yml --ref main` 补跑）；job 列表与数量以该文件为准，数量用 `yq '.jobs | keys | length' .github/workflows/ci.yml` 现取）：
+  - **不跑**：`go test ./...`（全量，含 CI 的 `-race` 口径）、Gradle 构建与单测、`docker build`。
+- CI 覆盖（`.github/workflows/ci.yml`，`push: main` + `pull_request: main` + `workflow_dispatch`（GitHub 丢失 push 事件时用 `gh workflow run ci.yml --ref main` 补跑）；job 列表以该文件 `jobs:` 段为准，不在此写死）：
   - `Media Server (Go)`：gofmt、go vet、go build、`go test -race -count=1 ./...`。
   - `VOD Extractor (Python)`：`py_compile`、ruff 0.16.8、unittest。
-  - `Media App (Android)`：normal 与 legacy 均编译 `assembleDebug` + `assembleRelease`（R8/资源压缩问题在 PR 阶段暴露）、`testDebugUnitTest`（normal）、`lintDebug`（normal）；release APK 作为 CI artifact 保留 7 天，供 TV 真机走查（未注入令牌、临时 debug 签名，不可发版）。
+  - `Media App (Android)`：normal 与 legacy 均编译 `assembleDebug` + `assembleRelease`（R8/资源压缩问题在 PR 阶段暴露）、`testDebugUnitTest`（normal 与 legacy）、`lintDebug`（normal）；release APK 作为 CI artifact 保留 7 天，供 TV 真机走查（未注入令牌、临时 debug 签名，不可发版）。
 - CI 覆盖不到、必须本地/真机验证的：Android TV 安装与 UI 走查（**TV 真机优先**，无合格 TV 真机才用模拟器：设备选择判据见 skill `android-emulator-debug` 与 `media-app-release`「设备选择」；APK 部署与 TV UI/UX 约定见 `media_app/AGENTS.md` 与 skill `media-app-release`/`media-app-tv-ui`）；youtube 播放解析的真实链路依赖服务器 cookies/PO Token，CI 只跑单测，改动该链路时需在服务器侧实测（见 `vod_extractor/AGENTS.md`）。
 - 镜像构建：本仓 CI 无镜像构建 job；`deploy/` 生产镜像由部署服务器 `make build` 构建（交付链路，不是开发机本地验证），本地不做 `docker build`。
 - 发版/发布门禁：media_app APK 发版由 GitHub Actions 在 tag 上构建发布（见下节）；服务端部署按 `deploy/README.md`。

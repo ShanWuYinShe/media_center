@@ -8,12 +8,15 @@ API 契约见 `API.md`。
 
 ## 构建 & 测试
 
+本地提交前只跑秒级检查（与根 `AGENTS.md` 的「CI 门禁与本地验证分工」一致）：
+
 ```bash
 go build ./...        # 编译
 go vet ./...          # 静态检查
 gofmt -l .            # 格式检查（列出不合规文件）
-go test ./...         # 单元测试
 ```
+
+全量单测由 CI 执行（`go test -race -count=1 ./...`，见 `.github/workflows/ci.yml`），本地不跑。
 
 HTTP 服务监听 `PORT`（容器内默认 8787）。
 
@@ -48,7 +51,7 @@ HTTP 服务监听 `PORT`（容器内默认 8787）。
 |------|------|------|
 | GET | `/health` | 健康检查(容器 healthcheck 与内网探活用;响应含 `cache` 命中/上游耗时计数;catalog 故障原因 `catalogError` 仅此路径回显) |
 | GET | `/healthz` | 存活探针(独立站约定,无鉴权,nginx /healthz 直达) |
-| GET | `/api/health` | 健康检查公网别名(经 nginx 前缀重写,排障可直接 curl) |
+| GET | `/api/health` | 健康检查公网兼容别名(`main.go` 直接路由到同一 handler,不依赖 nginx rewrite;排障可直接 curl) |
 | GET | `/api/providers` | 有哪些视频源 |
 | GET | `/api/providers/{provider}/bootstrap` | 首页启动聚合(providers + 该源分类，一次 RTT) |
 | GET | `/api/providers/{provider}/categories` | 某源的分类 |
