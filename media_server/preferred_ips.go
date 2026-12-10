@@ -249,6 +249,10 @@ func (p *preferredIPPool) collect(ctx context.Context) ([]string, bool) {
 	return collected, anySourceOK
 }
 
+// preferredHTTPClient 是拉公共优选源的专用客户端:不再裸用 http.DefaultClient,
+// 跟随重定向时只许 https 公网目标(见 upstream_redirect.go);超时由请求 context 控制。
+var preferredHTTPClient = &http.Client{CheckRedirect: publicRedirectPolicy}
+
 func (p *preferredIPPool) fetchSource(ctx context.Context, source string) (string, error) {
 	reqCtx, cancel := context.WithTimeout(ctx, preferredIPSourceTimeout)
 	defer cancel()
@@ -256,7 +260,7 @@ func (p *preferredIPPool) fetchSource(ctx context.Context, source string) (strin
 	if err != nil {
 		return "", err
 	}
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := preferredHTTPClient.Do(req)
 	if err != nil {
 		return "", err
 	}

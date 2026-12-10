@@ -8,6 +8,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 )
 
 // handleProviders 返回 App 可选的视频源:
@@ -71,6 +72,10 @@ func (s *mediaServer) providersList(ctx context.Context) ([]ProviderInfo, error)
 	return items, nil
 }
 
+// defaultCredentialsLimiter 是进程级默认防线:main() 构造时已显式接线,这里仅作 nil 兜底
+// (测试裸构造 mediaServer 或未来漏接线时行为与生产一致,而非 panic)。
+var defaultCredentialsLimiter = newIPWindowLimiter(credentialsPerMinuteLimit, time.Minute)
+
 // handleProviderCredentials 返回 admin 配置的 provider 凭证(如 bilibili SESSDATA)。
 // App 端拉取后用于请求高分辨率内容。无凭证时返回空数组。
 //
@@ -84,7 +89,12 @@ func (s *mediaServer) handleProviderCredentials(w http.ResponseWriter, r *http.R
 		s.writeError(w, &apiError{Status: http.StatusUnauthorized, Code: "UNAUTHORIZED", Message: "凭证接口未授权。"})
 		return
 	}
-	if !s.credentialsLimiter.allow(clientIPFromRequest(r)) {
+	credentialsLimiter := s.credentialsLimiter
+	if credentialsLimiter == nil {
+		credentialsLimiter = defaultCredentialsLimiter
+	}
+	if !credentialsLimiter.allow(clientIPFromRequest(r)) {
+		w.Header().Set("Retry-After", "60")
 		s.writeError(w, &apiError{Status: http.StatusTooManyRequests, Code: "RATE_LIMITED", Message: "请求过于频繁,请稍后再试。"})
 		return
 	}

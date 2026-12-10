@@ -325,6 +325,12 @@ func (s *mediaServer) warmYouTubeTarget(ctx context.Context, target youtubeWarmT
 		_, err = s.refreshYouTubeSearch(ctx, target.query)
 	}
 	if err != nil {
+		if isExtractorBusy(err) {
+			// extractor 回 busy 说明它活着(容量问题而非基础设施故障):
+			// 与搜索/解析路径一致记成功,避免误记 infra 失败重开熔断或占住探测名额。
+			s.youtubeCircuit().recordSuccess()
+			return youtubeWarmRetryDelay, err
+		}
 		if classifyYouTubeFailure(err) == youtubeFailureInfra {
 			s.youtubeCircuit().recordInfraFailure(youtubeFailureLabel(err), time.Now())
 		}

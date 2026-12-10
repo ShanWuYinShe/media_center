@@ -86,6 +86,11 @@ type bilibiliSearchClient struct {
 	cacheMu sync.Mutex
 	cache   map[string]bilibiliSearchCacheEntry
 
+	// flights 做同 (query,page) 单飞:缓存未命中时并发请求共享一次上游搜索,
+	// 避免多端同词同页冷缓存时重复打 B 站接口(锁只护 map,不包网络)。
+	flightMu sync.Mutex
+	flights  map[string]*bilibiliSearchFlight
+
 	failuresTotal atomic.Int64
 	lastFailure   atomic.Value // string: 最近一次失败原因(code+msg)
 	lastFailureAt atomic.Value // time.Time
@@ -130,9 +135,17 @@ var defaultBilibiliSearchLimiter = newIPWindowLimiter(bilibiliSearchPerMinuteLim
 
 func newBilibiliSearchClient() *bilibiliSearchClient {
 	return &bilibiliSearchClient{
-		http:  &http.Client{Timeout: bilibiliSearchTimeout},
-		cache: make(map[string]bilibiliSearchCacheEntry),
+		http:    &http.Client{Timeout: bilibiliSearchTimeout, CheckRedirect: publicRedirectPolicy},
+		cache:   make(map[string]bilibiliSearchCacheEntry),
+		flights: make(map[string]*bilibiliSearchFlight),
 	}
+}
+
+type bilibiliSearchFlight struct {
+	done  chan struct{}
+	items []VideoSummary
+	total int64
+	err   error
 }
 
 // bilibiliNavPayload 用于从 nav 接口提取 WBI 密钥。
@@ -286,14 +299,10 @@ func (c *bilibiliSearchClient) getJSON(ctx context.Context, target string, param
 	return io.ReadAll(io.LimitReader(resp.Body, 2<<20))
 }
 
-// searchVideos 按关键词全站搜索 B 站视频(单页)。任何错误都计入失败观测
-// (defer 统一记,覆盖 nav/签名/上游各阶段),供 /health 的 bilibiliSearch 暴露。
-func (c *bilibiliSearchClient) searchVideos(ctx context.Context, query string, page int) (items []VideoSummary, total int64, err error) {
-	defer func() {
-		if err != nil {
-			c.recordFailure(err.Error())
-		}
-	}()
+// searchVideos 按关键词全站搜索 B 站视频(单页):先查缓存,未命中经单飞合并
+// 同 key 并发请求后只由 leader 打上游(脱绑 leader 自身取消,等待者按各自 ctx 放弃)。
+// 失败观测的 defer 统一记在 leader 的上游路径(searchVideosUpstream),等待者不重复计数。
+func (c *bilibiliSearchClient) searchVideos(ctx context.Context, query string, page int) ([]VideoSummary, int64, error) {
 	query = strings.TrimSpace(query)
 	if query == "" {
 		return []VideoSummary{}, 0, nil
@@ -305,6 +314,41 @@ func (c *bilibiliSearchClient) searchVideos(ctx context.Context, query string, p
 	if items, total, ok := c.cacheGet(cacheKey); ok {
 		return items, total, nil
 	}
+	c.flightMu.Lock()
+	if c.flights == nil {
+		c.flights = make(map[string]*bilibiliSearchFlight)
+	}
+	if flight, ok := c.flights[cacheKey]; ok {
+		c.flightMu.Unlock()
+		select {
+		case <-flight.done:
+			return flight.items, flight.total, flight.err
+		case <-ctx.Done():
+			return nil, 0, ctx.Err()
+		}
+	}
+	flight := &bilibiliSearchFlight{done: make(chan struct{})}
+	c.flights[cacheKey] = flight
+	c.flightMu.Unlock()
+
+	items, total, err := c.searchVideosUpstream(context.WithoutCancel(ctx), query, page, cacheKey)
+
+	c.flightMu.Lock()
+	flight.items, flight.total, flight.err = items, total, err
+	delete(c.flights, cacheKey)
+	c.flightMu.Unlock()
+	close(flight.done)
+	return items, total, err
+}
+
+// searchVideosUpstream 执行真正的上游搜索(nav 取密钥 → 签名 → 请求 → 回填缓存)。
+// query 已归一化、page 已钳制、cacheKey 已确认未命中的前提下调用;统一在尾部计失败观测。
+func (c *bilibiliSearchClient) searchVideosUpstream(ctx context.Context, query string, page int, cacheKey string) (items []VideoSummary, total int64, err error) {
+	defer func() {
+		if err != nil {
+			c.recordFailure(err.Error())
+		}
+	}()
 
 	mixinKey, err := c.ensureMixinKey(ctx)
 	if err != nil {

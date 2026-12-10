@@ -194,7 +194,7 @@ App 首页启动聚合端点：一次返回 providers 与指定 provider 的分�
 
 - `items` 只包含 `approved` 剧集，顺序与来源合集列表一致；未过审剧集不会出现（审核关卡不被绕过）。
 - `currentIndex` 是当前视频在 `items` 中的下标；当前视频未过审/不在队列时为 `-1`。
-- 视频不在任何合集，或合集内没有已审核剧集时返回 `{"collection":null,"currentIndex":-1,"items":[]}`（200，不是错误）。
+- 视频不在任何合集时返回 `{"collection":null,"currentIndex":-1,"items":[]}`（200，不是错误）；视频在合集中但合集内没有已审核剧集时 `collection` 非空（含真实 `id`/`title`、`total:0`）且 `currentIndex=-1`、`items` 为空，客户端应以 `items` 为空（而非 `collection` 为 null）判无连播队列。
 - 队列下发上限 **500 集**（`collection.total` 仍为真实总集数）：该端点只服务"播完自动下一集"，超大合集全量下发会让响应体随集数线性增长；客户端应只依赖 `currentIndex` 与相邻项。
 - 合集关系由采集工具通过内部接口写入，不属于公开 API。
 
@@ -258,7 +258,7 @@ YouTube 缩略图代理：服务端代取 `i.ytimg.com` 图片并返回字节（
 - `quality`：`hq`（480px，所有视频必有）/ `sd`（640px，缺失时回退 hq）/ `maxres`（1280px，缺失时依次回退 sd → hq）。
 - 响应 `image/jpeg`，带 `Cache-Control: public, max-age=7d, immutable`（URL 以 .jpg 结尾，Cloudflare 默认静态缓存生效）；服务端另有进程内 LRU（48 条、单张上限 512KiB，最坏 24MiB）避免反复回源。
 - 全部候选缺失返回 404 `THUMBNAIL_UNAVAILABLE`（统一 JSON 错误包络，`no-store`）。无鉴权——URL 形态固定、不能代理任意地址，不是开放代理。
-- 带 per-IP 限流（150/min/IP，超出 429 + `Retry-After: 60`）：每个缓存 miss 都是一次服务端到 googlevideo 的回源，限流防止本端点被当免费图片 CDN 刷爆带宽；**LRU 命中不计配额**。
+- 带 per-IP 限流（150/min/IP，超出 429 + `Retry-After: 60`）：每个缓存 miss 都是一次服务端到 i.ytimg.com 的回源，限流防止本端点被当免费图片 CDN 刷爆带宽；**LRU 命中不计配额**。
 
 **youtube 实时搜索/分类结果里的 `thumbnailUrl`（hq）与 `thumbnailUrlLarge`（maxres）已自动改写为本端点地址**（配置了 `MEDIA_SERVER_PUBLIC_URL` 时），App 无需发版即可修复封面裂图；未配置公网基址时保持原始地址（本地开发）。
 
@@ -327,7 +327,7 @@ TV 所在网络与服务器出口完全不是一回事。服务端只提供候�
 
 - `items`：候选 IPv4 列表（纯字面量，不含端口/协议）。顺序仅供参考，**客户端必须
   自己测速排序**，不要直接取第一个当最优。
-- `updatedAt`：候选池最近一次成功刷新的时间（RFC3339）；缺失表示仍在用内置种子池。
+- `updatedAt`：候选池最近一次写入时间（RFC3339）；进程启动时为池构造时刻（此时 `items` 为内置种子池），公共优选源刷新成功后为该次刷新时刻。服务端不区分种子与刷新来源，客户端无需依赖该字段判鲜度。
 - `cacheSeconds`：客户端可缓存时长，正常每天最多请求一两次。
 
 特性与约束：

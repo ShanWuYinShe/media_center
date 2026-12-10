@@ -48,7 +48,10 @@ func TestCatalogReopenRecoversFromStartupFailure(t *testing.T) {
 		t.Fatalf("healthz should expose catalog status only, got %s", health.Body.String())
 	}
 	detail := httptest.NewRecorder()
-	s.ServeHTTP(detail, httptest.NewRequest(http.MethodGet, "/health", nil))
+	detailReq := httptest.NewRequest(http.MethodGet, "/health", nil)
+	// /health 的详细错误只对回环来源回显(公网经 nginx 访问只给状态)。
+	detailReq.RemoteAddr = "127.0.0.1:52345"
+	s.ServeHTTP(detail, detailReq)
 	if !strings.Contains(detail.Body.String(), "\"catalog\":\"error\"") ||
 		!strings.Contains(detail.Body.String(), "not a directory") {
 		t.Fatalf("/health should expose catalog error, got %s", detail.Body.String())

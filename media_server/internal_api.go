@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"crypto/subtle"
 	"database/sql"
 	"encoding/json"
@@ -395,6 +396,10 @@ func (s *mediaServer) handleInternalDelete(w http.ResponseWriter, r *http.Reques
 	s.writeJSON(w, http.StatusOK, map[string]any{"deleted": deleted, "videoDeleted": videoDeleted})
 }
 
+// internalExportTimeout 是全量导出查询的 ctx 上限:该路径绕过 75s API 超时包裹做流式写出,
+// 但 DB 查询本身必须有界,避免慢客户端/挂起查询无限期占用连接(10 分钟覆盖数万条导出)。
+const internalExportTimeout = 10 * time.Minute
+
 // handleInternalExport 导出 catalog 的全部成员(可选按分类筛选),供"把数据部署到其他地方":
 // 返回的每条 item 与导入接口字段兼容(含 status/pinned/rank),把该 JSON 原样 POST 到另一处
 // media_server 的 /internal/catalog/import 即可忠实重建分类数据(approved 项一步上线)。
@@ -424,7 +429,10 @@ func (s *mediaServer) handleInternalExport(w http.ResponseWriter, r *http.Reques
 	// 恢复后可用 /internal/catalog/collections 原样回放(或重新跑同步脚本)。
 	// 所有校验与可能失败的查询都在写出第一个字节之前完成,错误仍能以统一
 	// JSON 包络返回。
-	collections, err := s.catalogHandle().Collections("")
+	// 导出查询绑 10 分钟上限 ctx:绕过超时包裹只是为了流式写出,不代表查询可以无界。
+	exportCtx, cancelExport := context.WithTimeout(r.Context(), internalExportTimeout)
+	defer cancelExport()
+	collections, err := s.catalogHandle().CollectionsContext(exportCtx, "")
 	if err != nil {
 		s.writeError(w, fmt.Errorf("export collections: %w", err))
 		return
@@ -440,7 +448,7 @@ func (s *mediaServer) handleInternalExport(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	count := 0
-	err = s.catalogHandle().EachMember(category, status, func(it PendingReviewItem) error {
+	err = s.catalogHandle().EachMemberContext(exportCtx, category, status, func(it PendingReviewItem) error {
 		if count > 0 {
 			if _, err := io.WriteString(w, ","); err != nil {
 				return err

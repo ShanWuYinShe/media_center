@@ -303,9 +303,15 @@ func (s *mediaServer) appDownloadURL(r *http.Request, variant, sha256Hex string)
 	// 仅当反代显式告知 http(本地调试)或测试 URL 带 scheme 时才改写。
 	scheme := "https"
 	if forwarded := strings.TrimSpace(r.Header.Get("X-Forwarded-Proto")); forwarded != "" {
-		scheme = strings.Split(forwarded, ",")[0]
+		// scheme 只接受 http/https 白名单:转发头是请求方可影响面,任意值都会拼进下发
+		// 的 apkUrl,异常 scheme 必须忽略回落 https(仅本地调试允许 http)。
+		if candidate := strings.ToLower(strings.TrimSpace(strings.Split(forwarded, ",")[0])); candidate == "http" || candidate == "https" {
+			scheme = candidate
+		}
 	} else if r.URL.Scheme != "" {
-		scheme = r.URL.Scheme
+		if candidate := strings.ToLower(r.URL.Scheme); candidate == "http" || candidate == "https" {
+			scheme = candidate
+		}
 	}
 	prefix := strings.TrimRight(strings.TrimSpace(r.Header.Get("X-Forwarded-Prefix")), "/")
 	if prefix == "" {

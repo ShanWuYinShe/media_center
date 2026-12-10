@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"database/sql"
 	"fmt"
 	"strings"
@@ -215,11 +216,17 @@ func (c *Catalog) ListMembers(categoryID, status string, limit, offset int) ([]P
 // EachMember 按 ListMembers 同一口径(不限分页)逐条回调成员,供全量导出流式写出:
 // 内存里任意时刻只保留当前一条,不必先攒出完整切片。
 func (c *Catalog) EachMember(categoryID, status string, fn func(PendingReviewItem) error) error {
+	return c.EachMemberContext(context.Background(), categoryID, status, fn)
+}
+
+// EachMemberContext 是 EachMember 的请求上下文版本:导出路径绕过 API 超时包裹,
+// 查询必须绑一个有界 ctx(调用方给 10 分钟上限),客户端断开/超时后查询可取消。
+func (c *Catalog) EachMemberContext(ctx context.Context, categoryID, status string, fn func(PendingReviewItem) error) error {
 	query, args, err := memberListSQL(categoryID, status, 0, 0)
 	if err != nil {
 		return err
 	}
-	rows, err := c.db.Query(query, args...)
+	rows, err := c.db.QueryContext(catalogRequestContext(ctx), query, args...)
 	if err != nil {
 		return fmt.Errorf("query members: %w", err)
 	}

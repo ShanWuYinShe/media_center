@@ -32,6 +32,16 @@ import (
 const (
 	youtubeSearchPerMinuteLimit  = 12
 	youtubeResolvePerMinuteLimit = 20
+)
+
+// defaultYouTube*Limiter 是进程级默认防线:main() 构造时已显式接线,这里仅作 nil 兜底
+// (测试裸构造 mediaServer 或未来漏接线时与生产行为一致,而非 panic)。
+var (
+	defaultYouTubeSearchLimiter  = newIPWindowLimiter(youtubeSearchPerMinuteLimit, time.Minute)
+	defaultYouTubeResolveLimiter = newIPWindowLimiter(youtubeResolvePerMinuteLimit, time.Minute)
+)
+
+const (
 	// resolve 响应(yt-dlp JSON)读取上限。完整 JSON 通常数百 KB、格式很多的长
 	// 视频也就 1~2MB;8MB 留 4 倍余量,并把 64M 容器里单请求最坏分配从 20MB
 	// 压到 8MB。与 vod_extractor 的 VOD_EXTRACTOR_MAX_OUTPUT_BYTES 默认值对齐
@@ -70,6 +80,10 @@ var extractorBusyBackoff = 3 * time.Second
 // http.Client 不设总超时,由每个请求的 context 控制。
 type ytClient struct {
 	vodExtractorURL string
+	// vodExtractorToken 是调用内网 extractor 的共享令牌(env MEDIA_SERVER_VOD_EXTRACTOR_TOKEN),
+	// 非空时以 X-Vod-Extractor-Token 头随每个请求发送(与 vod_extractor 侧同契约);
+	// 为空则不带头(未启用鉴权的旧部署)。
+	vodExtractorToken string
 	// publicBase 是本服务的公网基址(MEDIA_SERVER_PUBLIC_URL):非空时,
 	// 搜索/分类结果里的封面 URL 改写为服务端缩略图代理(见 youtube_thumb.go)——
 	// 国内直连 i.ytimg.com 不可达。空串保持原始地址(本地开发/未配置)。
@@ -229,6 +243,9 @@ func (c *ytClient) postExtractor(ctx context.Context, path string, payload any, 
 			return nil, fmt.Errorf("build extractor request: %w", err)
 		}
 		req.Header.Set("Content-Type", "application/json")
+		if c.vodExtractorToken != "" {
+			req.Header.Set("X-Vod-Extractor-Token", c.vodExtractorToken)
+		}
 		resp, err := c.http.Do(req)
 		if err != nil {
 			return nil, fmt.Errorf("extractor request: %w", err)
@@ -420,7 +437,11 @@ func (s *mediaServer) handleYouTubeSearch(w http.ResponseWriter, r *http.Request
 		s.writeYouTubeCircuitOpen(w, retryAfter, "UPSTREAM_UNAVAILABLE", "YouTube 服务暂不可用，请稍后重试。")
 		return
 	}
-	if !s.youtubeSearchLimiter.allow(clientIPFromRequest(r)) {
+	searchLimiter := s.youtubeSearchLimiter
+	if searchLimiter == nil {
+		searchLimiter = defaultYouTubeSearchLimiter
+	}
+	if !searchLimiter.allow(clientIPFromRequest(r)) {
 		// 探测名额可能刚被上面的 allow 拿到,这里没打上游就退出,必须归还。
 		s.youtubeCircuit().releaseProbe()
 		w.Header().Set("Retry-After", "60")
@@ -520,7 +541,11 @@ func (s *mediaServer) handleYouTubeResolve(w http.ResponseWriter, r *http.Reques
 		s.writeYouTubeCircuitOpen(w, retryAfter, "RESOLVE_UNAVAILABLE", "解析服务暂不可用，请稍后重试。")
 		return
 	}
-	if !s.youtubeResolveLimiter.allow(clientIPFromRequest(r)) {
+	resolveLimiter := s.youtubeResolveLimiter
+	if resolveLimiter == nil {
+		resolveLimiter = defaultYouTubeResolveLimiter
+	}
+	if !resolveLimiter.allow(clientIPFromRequest(r)) {
 		s.youtubeCircuit().releaseProbe()
 		w.Header().Set("Retry-After", "60")
 		s.writeError(w, &apiError{Status: http.StatusTooManyRequests, Code: "RATE_LIMITED", Message: "解析请求过于频繁,请稍后再试。"})

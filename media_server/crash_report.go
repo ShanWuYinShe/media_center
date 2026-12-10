@@ -44,6 +44,8 @@ var crashLogLock sync.Mutex
 // modernc SQLite 堆与 Go 运行时余量,会在 64M 容器里被 OOMKill。
 // 单表 16384 条(≈1.6MB/表,5 表 ≤8MB)对家用场景足够;表满后新 key 直接按
 // 限流拒绝(已有条目判定不受影响),IPv6 轮换攻击下内存仍有界。
+// 单表 16384 条(≈1.6MB/表,5 表 ≤8MB)对家用场景足够;表满且无过期可清时
+// 淘汰重置时间最早的条目接纳新 key(见 allow),IPv6 轮换攻击下内存仍有界。
 const maxLimiterEntries = 16384
 
 // ipWindowLimiter 是 per-IP 固定窗口限流器(崩溃上报/凭证/搜索等端点共用)。
@@ -89,7 +91,20 @@ func (l *ipWindowLimiter) allow(key string) bool {
 				}
 			}
 			if len(l.entries) >= maxLimiterEntries {
-				return false
+				// 仍满:淘汰窗口重置(start)最早的条目接纳新 key,替代「拒新」——
+				// 否则 IPv6 轮换填表可让窗口内首次访问的新客户端被 429 到下个窗口;
+				// 被淘汰者下次访问按新 key 重新计数。表大小恒定,内存仍有界。
+				var oldestKey string
+				var oldestStart time.Time
+				first := true
+				for k, e := range l.entries {
+					if first || e.start.Before(oldestStart) {
+						oldestKey, oldestStart, first = k, e.start, false
+					}
+				}
+				if oldestKey != "" {
+					delete(l.entries, oldestKey)
+				}
 			}
 		}
 		l.entries[key] = &ipWindow{start: now, count: 1}
@@ -115,6 +130,7 @@ func (s *mediaServer) handleCrashReport(w http.ResponseWriter, r *http.Request) 
 		limiter = defaultCrashLimiter
 	}
 	if !limiter.allow(clientIPFromRequest(r)) {
+		w.Header().Set("Retry-After", "60")
 		s.writeError(w, &apiError{Status: http.StatusTooManyRequests, Code: "RATE_LIMITED", Message: "上报过于频繁,请稍后再试。"})
 		return
 	}
