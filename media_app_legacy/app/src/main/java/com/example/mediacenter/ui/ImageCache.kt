@@ -40,7 +40,7 @@ class ThumbnailHttpException(val code: Int) : IOException("Thumbnail HTTP $code"
 // 缩略图并发限流:最多 4 个同时下载,防止滚动长列表时打满网络/内存。
 val ThumbnailFetchSemaphore = Semaphore(4)
 
-// 缩略图客户端:带磁盘缓存 + trust-all TLS。8s 连接超时,15s 读超时,跟随重定向
+// 缩略图客户端:带磁盘缓存 + 与 shared 同源的 TLS 配置。8s 连接超时,15s 读超时,跟随重定向
 // (上游图床可能 302 到 CDN)。注意:newBuilder() 会复制 Cache——参见
 // OkHttpClient.newBuilder() 文档(新 client 共享原 cache)。
 val ThumbnailHttpClient: OkHttpClient = AppHttpClient.cachedShared.newBuilder()

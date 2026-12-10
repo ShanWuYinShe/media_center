@@ -112,6 +112,10 @@ class BilibiliApi(
 
         val options = buildPlaybackOptions(bvid, pageIndex, payload)
         if (options.isEmpty()) throw BilibiliApiException("B 站未返回播放流(可能触发风控)")
+        // 多段日志放调用方(与新版一致):纯解析函数被 JVM 单测直接调用,不应依赖 android.util.Log。
+        options.firstOrNull()?.segments?.takeIf { it.size > 1 }?.let { segments ->
+            AppLog.i("Bili", "multi-segment durl (${segments.size} segments), will concatenate: $bvid")
+        }
 
         val pageDurations = if (pages.isNotEmpty()) pages.map { it.duration } else emptyList()
         PlaybackResult(
@@ -150,30 +154,37 @@ class BilibiliApi(
     }
 
     /**
-     * 解析 playurl 响应，构建播放选项。
-     *
+    * 解析 playurl 响应，构建播放选项。
+    *
      * durl 是 B 站针对**所请求 qn** 返回的一条真实可播放流(完整 MP4，已混流音视频),
      * 每个清晰度对应**不同的 durl URL**,不能复用同一条 url。因此这里恒返回**单个选项**,
      * 用所请求 qn 对应的标签标注;accept_quality 列出的其它清晰度需通过 [resolvePagePlayback]
      * 按新 qn 重新解析获取真实流，而不是把同一个 durl 贴上多个 qn 标签(此前实现即如此,
      * 导致「切清晰度」实际播放的始终是同一条流,且每次切换都触发无意义的重新解析)。
-     */
-    private fun buildPlaybackOptions(bvid: String, pageIndex: Int, payload: BiliPlayUrlResponse): List<PlaybackOption> {
+     * 例外:个别老视频的 durl 是按时间切片的多段 URL——全段按序保留在
+     * [PlaybackOption.segments](与新版 media_app 同口径),播放时用
+     * ConcatenatingMediaSource 串联;只播第一段会把后半截视频直接截断。
+    */
+    // internal 而非 private:与新版一致可被 JVM 单测直接调用(payload 构造不依赖 Android)。
+    internal fun buildPlaybackOptions(bvid: String, pageIndex: Int, payload: BiliPlayUrlResponse): List<PlaybackOption> {
         val data = payload.data
-        val first = data.durl.firstOrNull()
-        if (first?.url.isNullOrBlank()) return emptyList()
+        // durl 可能有多段:过滤空 URL 并去重(同一分片偶有重复下发),保序。
+        val segmentUrls = data.durl.mapNotNull { it.url.takeIf(String::isNotBlank) }.distinct()
+        val firstUrl = segmentUrls.firstOrNull() ?: return emptyList()
         val qn = data.quality
         // 标签优先用 accept_description 中对应 qn 的描述,缺失时回退到 qualityLabel。
         val label = data.acceptDescription.getOrNull(data.acceptQuality.indexOf(qn))
             ?.takeIf { it.isNotBlank() }
             ?: qualityLabel(qn)
-        AppLog.i("Bili", "option: $label qn=$qn")
+        // 本函数是纯逻辑(多段日志在调用方 resolvePlayback 里打),以便 JVM 单测直接调用,不依赖 android.util.Log。
         return listOf(
             PlaybackOption(
                 id = "bili-$bvid-p$pageIndex-q$qn",
                 kind = "vod",
                 label = label,
-                url = first.url,
+                url = firstUrl,
+                // 单段时为 null(保持旧序列化形态);多段才填充,播放层据此串联。
+                segments = segmentUrls.takeIf { it.size > 1 },
                 mimeType = "video/mp4",
                 headers = BiliCdnHeaders,
                 qn = qn,
@@ -439,7 +450,8 @@ private data class BiliViewResponse(
 }
 
 @Serializable
-private data class BiliPlayUrlResponse(
+// internal:buildPlaybackOptions 已 internal 供 JVM 单测,参数类型需同模块可见(与新版 BilibiliApiModels 一致)。
+internal data class BiliPlayUrlResponse(
     val code: Int = 0,
     val data: PlayUrlData = PlayUrlData(),
 ) {
@@ -459,5 +471,3 @@ private data class BiliPlayUrlResponse(
         )
     }
 }
-
-

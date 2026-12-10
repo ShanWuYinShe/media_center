@@ -78,9 +78,19 @@ internal fun Dialog.applySafeDialogLayout(
     )
 }
 
+/**
+ * 把弹窗登记到 Activity 的统一集合(settingsDialogs,弱引用集合):onDestroy 时统一
+ * dismiss,避免 Activity 销毁时弹窗还挂在窗口上导致 WindowLeaked/死回调。
+ * 本文件所有 Dialog(activity) 创建点都经 .also{ trackDialog(it) } 登记;
+ * 设置页弹窗(SettingsScreen)同样用这个集合。
+ */
+internal fun MainActivity.trackDialog(dialog: Dialog) {
+    settingsDialogs.add(dialog)
+}
+
 internal fun MainActivity.showDescriptionDialog(title: String, description: String) {
         val activity = this
-        Dialog(activity).apply {
+        Dialog(activity).also { trackDialog(it) }.apply {
             requestWindowFeature(Window.FEATURE_NO_TITLE)
             val card = LinearLayout(activity).apply {
                 orientation = LinearLayout.VERTICAL
@@ -133,7 +143,7 @@ internal fun MainActivity.showDescriptionDialog(title: String, description: Stri
      */
 internal fun MainActivity.showSystemInfoDialog() {
         val activity = this
-        Dialog(activity).apply {
+        Dialog(activity).also { trackDialog(it) }.apply {
             requestWindowFeature(Window.FEATURE_NO_TITLE)
             val card = LinearLayout(activity).apply {
                 orientation = LinearLayout.VERTICAL
@@ -207,10 +217,10 @@ internal fun MainActivity.showSystemInfoDialog() {
             val prefIpRow = row("网络加速", com.example.mediacenter.net.PreferredIpStore.statusText())
             // 连接模式:HTTPS 握手失败自动降级明文 HTTP 后显示,便于排查 TLS 兼容性。
             row("连接模式", if (viewModel.httpFallbackActive) "明文 HTTP(已降级)" else "HTTPS", highlight = viewModel.httpFallbackActive)
-            // TLS 引擎与校验降级计数:Conscrypt 主路径 / 平台回退,以及证书校验
-            // soft-fail 接受连接的次数。与"连接模式"一起构成网络链路诊断三件套。
+            // TLS 引擎与校验失败计数:Conscrypt 主路径 / 平台回退,以及证书校验
+            // 被拒绝的累计次数(>0 说明设备时钟/信任库有问题)。与"连接模式"一起构成网络链路诊断三件套。
             row("TLS 引擎", AppHttpClient.tlsPathLabel, highlight = AppHttpClient.tlsPathLabel != "Conscrypt")
-            row("TLS 校验降级", "${AppHttpClient.softFailCount} 次", highlight = AppHttpClient.softFailCount > 0)
+            row("TLS 校验失败拒绝", "${AppHttpClient.certificateFailureCount} 次", highlight = AppHttpClient.certificateFailureCount > 0)
             // 排查"检查更新失败 / 检查系统时间"类问题最关键的现场:
             // 设备当前时间(证书时间类失败的确定性依据)与最近一次错误文案。
             row("系统时间", SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.getDefault()).format(Date()))
@@ -416,7 +426,7 @@ internal fun MainActivity.showOptionListDialog(
     onSelect: ((Int) -> Unit)?,
 ) {
     val activity = this
-    Dialog(activity).apply {
+    Dialog(activity).also { trackDialog(it) }.apply {
         requestWindowFeature(Window.FEATURE_NO_TITLE)
         val card = LinearLayout(activity).apply {
             orientation = LinearLayout.VERTICAL
@@ -608,7 +618,7 @@ internal fun MainActivity.showUpdateAvailableDialog(
     onUpdate: () -> Unit,
 ) {
     val activity = this
-    Dialog(activity).apply {
+    Dialog(activity).also { trackDialog(it) }.apply {
         requestWindowFeature(Window.FEATURE_NO_TITLE)
         setCanceledOnTouchOutside(false)
         val card = LinearLayout(activity).apply {
@@ -702,7 +712,7 @@ internal fun MainActivity.showUpdateDownloadDialog(
 ): UpdateDownloadDialog {
     val activity = this
     val totalBytes = info.sizeBytes
-    val dialog = Dialog(activity)
+    val dialog = Dialog(activity).also { trackDialog(it) }
     dialog.requestWindowFeature(Window.FEATURE_NO_TITLE)
     dialog.setCanceledOnTouchOutside(false)
     val card = LinearLayout(activity).apply {
@@ -777,7 +787,7 @@ internal fun MainActivity.showUpdateDownloadDialog(
 internal fun MainActivity.promptInstallUpdate(result: UpdateDownloadResult.Ready) {
         val activity = this
         pendingUpdateApk = result.apk
-        Dialog(activity).apply {
+        Dialog(activity).also { trackDialog(it) }.apply {
             requestWindowFeature(Window.FEATURE_NO_TITLE)
             setCanceledOnTouchOutside(false)
             val card = LinearLayout(activity).apply {
@@ -855,7 +865,7 @@ internal fun MainActivity.handleInstallLaunch(result: InstallLaunchResult, apk: 
 
 internal fun MainActivity.showUpdateMessage(message: String) {
         val activity = this
-        Dialog(activity).apply {
+        Dialog(activity).also { trackDialog(it) }.apply {
             requestWindowFeature(Window.FEATURE_NO_TITLE)
             val card = LinearLayout(activity).apply {
                 orientation = LinearLayout.VERTICAL
@@ -882,7 +892,7 @@ internal fun MainActivity.showUpdateFailureDialog(
     onRetry: () -> Unit = { retryUpdateCheck() },
 ) {
         val activity = this
-        Dialog(activity).apply {
+        Dialog(activity).also { trackDialog(it) }.apply {
             requestWindowFeature(Window.FEATURE_NO_TITLE)
             val card = LinearLayout(activity).apply {
                 orientation = LinearLayout.VERTICAL
@@ -917,7 +927,7 @@ internal fun MainActivity.showWatchHistoryManageDialog(
     onRemove: () -> Unit,
 ) {
     val activity = this
-    Dialog(activity).apply {
+    Dialog(activity).also { trackDialog(it) }.apply {
         requestWindowFeature(Window.FEATURE_NO_TITLE)
         val card = LinearLayout(activity).apply {
             orientation = LinearLayout.VERTICAL

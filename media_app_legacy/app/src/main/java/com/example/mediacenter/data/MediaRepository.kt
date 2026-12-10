@@ -87,7 +87,7 @@ class MediaRepository(
         }
     }
 
-    override fun loadHomeSnapshot(): HomeSnapshot? =
+    override fun loadHomeSnapshot(): HomeSnapshotStore.Loaded? =
         context?.let { HomeSnapshotStore.load(it) }
 
     override fun saveHomeSnapshot(snapshot: HomeSnapshot) {
@@ -133,6 +133,10 @@ class MediaRepository(
 
     // 兼容包装:ViewModel 仍调 categories() 无参版本。
     override suspend fun categories(): List<ContentCategory> = api.categories(currentProvider).items.orEmpty()
+
+    /** 某视频所在合集的已审核剧集队列(用于自动连播);失败由调用方静默降级。 */
+    override suspend fun collectionFor(videoId: String): VideoCollectionResponse =
+        api.videoCollection(currentProvider, videoId)
 
     // 服务端无全局 search endpoint;分类浏览用 categoryVideos,关键词搜索在已加载的
     // 关键词搜索按 provider 分发:bilibili/youtube 走服务端实时通道(见下),其余 provider

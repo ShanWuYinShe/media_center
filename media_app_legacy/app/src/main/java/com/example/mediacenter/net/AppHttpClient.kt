@@ -42,19 +42,19 @@ import org.conscrypt.Conscrypt
  * TLS 1.2/1.3 和全部现代密码套件,完全不依赖平台 TLS 栈。同时把 4.4.2 缺失的
  * GTS Root R4 打包进应用信任库,恢复**真正的证书链校验**(不再是全量 trust-all)。
  *
- * **降级阶梯**(保留老设备"一定能连上"的承诺,但校验成为默认行为):
+ * **降级阶梯**(校验 fail-closed:连不上也不能接受未验证的对端身份):
  *  1. Conscrypt + 系统信任库 ∪ 内置 GTS Root R4,正常校验证书链;
- *  2. 校验失败(如设备时钟漂移、小众证书链)→ soft-fail 接受该连接并记日志,
- *     不中断请求(见 [SoftFailTrustManager]);
- *  3. Conscrypt 原生库无法加载(罕见 ABI,如 armeabi-v5)→ 回退平台 TLS +
- *     原 trust-all 补丁路径(见 [LegacyPlatformTls])。
+ *  2. 校验失败(如设备时钟漂移、小众证书链)→ 记诊断后拒绝连接,
+ *     抛 CertificateException 中断请求(见 [RejectOnFailureTrustManager]);
+ *  3. Conscrypt 原生库无法加载(罕见 ABI,如 armeabi-v5)→ 回退平台 TLS 的
+ *     默认 TrustManager(仍真实校验,不再 trust-all)。
  * 明文 HTTP 降级由 [com.example.mediacenter.data.MediaApi] 保留为最后的兜底。
  */
 object AppHttpClient {
     @Volatile private var appContext: Context? = null
 
     // TLS 配置按需构建(幂等):首次 newBuilder()/installHttpsUrlConnectionDefault()
-    // 访问时初始化。trust-all / 证书加载不需要每次都重建。
+    // 访问时初始化。证书加载不需要每次都重建。
     @Volatile private var tls: Tls? = null
     private val tlsLock = Any()
 
@@ -71,8 +71,8 @@ object AppHttpClient {
     @Volatile var tlsPathLabel: String = "未初始化"
         private set
 
-    /** 证书校验 soft-fail 累计次数:>0 说明存在"校验失败但接受连接"的连接。 */
-    @Volatile var softFailCount: Int = 0
+    /** 证书校验失败被拒绝的累计次数:>0 说明设备上真实发生过校验失败(见诊断弹窗)。 */
+    @Volatile var certificateFailureCount: Int = 0
         private set
 
     /**
@@ -125,7 +125,7 @@ object AppHttpClient {
     private const val INIT_WAIT_TIMEOUT_MS = 10_000L
 
     /** 共享的基础客户端(OkHttp 默认超时),用于无特殊超时需求的场景。 */
-    val shared: OkHttpClient by lazy { newBuilder().build() }
+    val shared: OkHttpClient by lazy { baseBuilder().build() }
 
     /**
      * 带磁盘缓存的共享客户端。用于缩略图等可重复利用的图片请求——legacy 之前只有内存 LruCache,
@@ -136,7 +136,8 @@ object AppHttpClient {
      */
     @Volatile private var cache: Cache? = null
     val cachedShared: OkHttpClient by lazy {
-        val b = newBuilder()
+        // 从共享客户端派生:连接池/Dispatcher 与 shared 同源,只追加磁盘 Cache。
+        val b = shared.newBuilder()
         cache?.let { b.cache(it) }
         b.build()
     }
@@ -151,8 +152,15 @@ object AppHttpClient {
         AppLog.i("Http", "disk cache enabled: ${dir.absolutePath} (50 MiB)")
     }
 
-    /** 返回已套用 TLS 配置的 Builder。未显式 init 时也会按需构建(无内置根时仅系统信任库)。 */
-    fun newBuilder(): OkHttpClient.Builder {
+    /**
+     * 返回已套用 TLS 配置的 Builder(从 [shared] 派生,复用同一连接池/Dispatcher,
+     * 与新版 media_app 的 AppHttpClient.newBuilder 同口径;旧实现每次新建池,
+     * 老盒子低内存下每个客户端各养一个池线程集)。调用方追加的超时/拦截器只作用于新实例。
+     */
+    fun newBuilder(): OkHttpClient.Builder = shared.newBuilder()
+
+    /** shared 的初始构造(独立函数避免 lazy 初始化递归调 [newBuilder])。 */
+    private fun baseBuilder(): OkHttpClient.Builder {
         // TLS 默认值/信任库由后台线程初始化;此刻未就绪则等待(正常≈0)。
         awaitInit()
         buildTls()
@@ -221,13 +229,13 @@ object AppHttpClient {
         }
         if (!installed) return null
         return try {
-            val trustManager = SoftFailTrustManager(buildTrustManagerWithBundledRoots())
+            val trustManager = RejectOnFailureTrustManager(buildTrustManagerWithBundledRoots())
             val sslContext = SSLContext.getInstance("TLS", "Conscrypt")
             sslContext.init(null, arrayOf<TrustManager>(trustManager), null)
             tlsPathLabel = "Conscrypt"
             AppLog.i(
                 "Http",
-                "TLS: Conscrypt + system roots + bundled GTS Root R4 (validation on, soft-fail on error)",
+                "TLS: Conscrypt + system roots + bundled GTS Root R4 (fail-closed validation)",
             )
             Tls(sslContext.socketFactory, trustManager, connectionSpecs = null)
         } catch (error: GeneralSecurityException) {
@@ -239,9 +247,9 @@ object AppHttpClient {
     /**
      * 构建"系统信任库 + 内置补充根"的 X509TrustManager。
      *
-     * Android 4.4.2 的系统信任库缺 GTS Root R4(2016 年签发),而媒体服务器
+    * Android 4.4.2 的系统信任库缺 GTS Root R4(2016 年签发),而媒体服务器
      * yinghuoren.com 的证书链锚定它(经 openssl verify 实测);不补则校验必失败,
-     * 只能退到 trust-all。这里把内置根并进系统信任库,校验逻辑保持完整。
+     * 只能放弃校验。这里把内置根并进系统信任库,校验逻辑保持完整。
      * bilibili 链锚定 GlobalSign Root CA,系统信任库已有,无需额外处理。
      */
     private fun buildTrustManagerWithBundledRoots(): X509TrustManager {
@@ -278,22 +286,24 @@ object AppHttpClient {
     }
 
     /**
-     * soft-fail TrustManager:先走真实证书链校验;校验失败时**接受**该连接并记日志。
-     *
-     * 取舍:本 App 只消费公开视频内容、连接自己的媒体服务器,传输层认证的价值有限,
-     * 且老盒子普遍存在时钟漂移 / 缺根证书等无法由 App 修复的问题。校验优先保证
-     * 大多数连接处于受保护状态;失败时降级到"加密但不验证对端身份",保住
-     * "一定能连上"的承诺,同时把失败原因留给日志 / 诊断页排查。
-     */
+     * fail-closed TrustManager:先走真实证书链校验;校验失败时记诊断并**拒绝**该连接。
+    *
+     * 取舍:旧实现校验失败时 soft-fail 放行,在同网段 MITM 下等于没有证书校验
+     * (攻击者自签一张 CN 与目标域名一致的证书即可冒充服务端,截获 Token 与
+     * 凭证接口下发的会话 cookie)。现在失败只记计数/日志后原样抛出
+     * CertificateException 中断握手,由上层 MediaApi 的错误分类给出可读提示;
+     * 时钟漂移类设备连不上是预期行为(提示校时),不能降级成不验证对端身份。
+    */
     @Suppress("CustomX509TrustManager", "TrustAllX509TrustManager")
-    private class SoftFailTrustManager(
+    private class RejectOnFailureTrustManager(
         private val delegate: X509TrustManager,
     ) : X509TrustManager {
         override fun checkClientTrusted(chain: Array<out X509Certificate>?, authType: String?) {
             try {
                 delegate.checkClientTrusted(chain, authType)
             } catch (error: CertificateException) {
-                acceptWithLog("client", error)
+                recordFailure("client", error)
+                throw error
             }
         }
 
@@ -301,17 +311,18 @@ object AppHttpClient {
             try {
                 delegate.checkServerTrusted(chain, authType)
             } catch (error: CertificateException) {
-                acceptWithLog("server", error)
+                recordFailure("server", error)
+                throw error
             }
         }
 
         override fun getAcceptedIssuers(): Array<X509Certificate> = delegate.acceptedIssuers
 
-        private fun acceptWithLog(kind: String, error: CertificateException) {
-            softFailCount++
+        private fun recordFailure(kind: String, error: CertificateException) {
+            certificateFailureCount++
             AppLog.w(
                 "Http",
-                "cert validation failed ($kind), soft-fail accepting connection: ${error.message}",
+                "cert validation failed ($kind), rejecting connection: ${error.message}",
                 error,
             )
         }
@@ -366,12 +377,14 @@ object AppHttpClient {
         .build()
 
     private fun buildLegacyTls(): Tls? = try {
-        val trustManager = TrustAllManager()
+        // 平台回退同样真实校验:只取平台默认 TrustManager,组装失败直接抛错回落
+        // 到 OkHttp 默认(仍是平台校验),绝不 trust-all。
+        val trustManager = platformTrustManager()
         val sslContext = SSLContext.getInstance("TLS").apply {
             init(null, arrayOf<TrustManager>(trustManager), null)
         }
         tlsPathLabel = "平台回退"
-        AppLog.w("Http", "TLS: platform fallback active (trust-all, legacy patched stack)")
+        AppLog.w("Http", "TLS: platform fallback active (platform default trust manager, legacy patched stack)")
         Tls(
             ModernTlsSocketFactory(sslContext.socketFactory),
             trustManager,
@@ -383,20 +396,15 @@ object AppHttpClient {
     }
 
     /**
-     * 信任所有服务器证书的 TrustManager(仅平台降级路径使用):对所有证书链直接放行。
-     * 优先路径走 [SoftFailTrustManager] 的真实校验,这里只是最后防线。
-     */
-    @Suppress("CustomX509TrustManager", "TrustAllX509TrustManager")
-    private class TrustAllManager : X509TrustManager {
-        override fun checkClientTrusted(chain: Array<out X509Certificate>?, authType: String?) {
-            // 不校验客户端证书。
-        }
-
-        override fun checkServerTrusted(chain: Array<out X509Certificate>?, authType: String?) {
-            // 信任所有服务器证书:不做链 / 有效期 / 吊销状态校验。
-        }
-
-        override fun getAcceptedIssuers(): Array<X509Certificate> = emptyArray()
+     * 平台默认 X509TrustManager(TrustManagerFactory 默认算法、系统默认信任库)。
+     * 找不到时抛 GeneralSecurityException,由 buildLegacyTls 的 catch 回落到
+     * OkHttp 默认配置,不会退化为全信任。
+    */
+    private fun platformTrustManager(): X509TrustManager {
+        val tmf = TrustManagerFactory.getInstance(TrustManagerFactory.getDefaultAlgorithm())
+        tmf.init(null as KeyStore?)
+        return tmf.trustManagers?.firstOrNull { it is X509TrustManager } as? X509TrustManager
+            ?: throw GeneralSecurityException("no X509TrustManager from platform TrustManagerFactory")
     }
 
     /**

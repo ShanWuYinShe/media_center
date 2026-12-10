@@ -7,6 +7,7 @@ import android.view.View
 import com.example.mediacenter.MainActivity
 import androidx.lifecycle.lifecycleScope
 import com.example.mediacenter.ui.config.BackdropAlpha
+import com.example.mediacenter.ui.config.BiliCdnHeaders
 import com.example.mediacenter.ui.config.MaxThumbnailBytes
 import com.example.mediacenter.ui.config.MaxThumbnailRetries
 import com.example.mediacenter.ui.config.PlaybackUserAgent
@@ -30,6 +31,7 @@ import kotlin.coroutines.resumeWithException
 import kotlin.math.min
 import okhttp3.Call
 import okhttp3.Callback
+import okhttp3.HttpUrl
 import okhttp3.Request
 import okhttp3.Response
 
@@ -200,6 +202,13 @@ internal suspend fun MainActivity.fetchThumbnailBytesWithRetry(
         }
     }
 
+/** 是否 B 站图床域名(封面需补 Referer):host 由 HttpUrl 解析,非法 URL 返回 false。 */
+internal fun isBilibiliImageHost(url: String): Boolean {
+    val host = HttpUrl.parse(url)?.host()?.lowercase() ?: return false
+    return host == "hdslb.com" || host.endsWith(".hdslb.com") ||
+        host == "bilibili.com" || host.endsWith(".bilibili.com")
+}
+
 internal suspend fun MainActivity.fetchThumbnailBytes(
     url: String,
     headers: Map<String, String>,
@@ -212,6 +221,16 @@ internal suspend fun MainActivity.fetchThumbnailBytes(
     }
     if (!headers.containsHeader("User-Agent")) {
         requestBuilder.header("User-Agent", PlaybackUserAgent)
+    }
+    // B 站图床集中补头(与新版 BilibiliImageLoaderFactory 同口径):catalog 缩略图是
+    // 上游 hdslb 原始地址,直连必须带 Referer/Origin,否则 CDN 返回 403 导致封面全空。
+    // 只对图床域名注入,调用方已显式给的头不覆盖(UA 已在上一步兜底,Referer/Origin 在此补)。
+    if (isBilibiliImageHost(url)) {
+        BiliCdnHeaders.forEach { (name, value) ->
+            if (!headers.containsHeader(name)) {
+                requestBuilder.header(name, value)
+            }
+        }
     }
     headers.forEach { (name, value) ->
         requestBuilder.header(name, value)
