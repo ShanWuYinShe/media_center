@@ -189,7 +189,7 @@ jobs:
           APKSIGNER="$(find "${ANDROID_HOME}/build-tools" -maxdepth 2 -type f -name apksigner 2>/dev/null | sort -V | tail -n 1 || true)"
           export EXPECTED_TAG EXPECTED_CERT_SHA256 APKSIGNER
           python3 - <<'PY'
-          import hashlib, json, os, pathlib, subprocess, sys
+          import hashlib, json, os, pathlib, re, subprocess, sys
 
           out = pathlib.Path("build/release-apk")
           expected_tag = os.environ.get("EXPECTED_TAG", "")
@@ -236,13 +236,20 @@ jobs:
                   if result.returncode != 0:
                       problems.append(f"{variant}: apksigner 校验失败: {result.stdout}{result.stderr}")
                   else:
+                      # apksigner 输出形如 "V2 Signer: certificate SHA-256 digest: ecb5…22"：
+                      # 行内有两个冒号，必须从行尾取最后一段，否则会把
+                      # "certificate SHA-256 digest" 文字一起当指纹比较（把正确配置误判成不一致）。
                       cert = ""
                       for line in result.stdout.splitlines():
                           if "certificate SHA-256 digest" in line:
-                              cert = line.split(":", 1)[1].strip().replace(":", "").lower()
-                              break
-                      if cert != expected_cert:
-                          problems.append(f"{variant}: 签名证书 SHA-256 与 ANDROID_EXPECTED_CERT_SHA256 不一致（实际 {cert or '未取到'}）")
+                              digest = line.rsplit(":", 1)[-1].replace(":", "").strip().lower()
+                              if re.fullmatch(r"[0-9a-f]{64}", digest):
+                                  cert = digest
+                                  break
+                      if not cert:
+                          problems.append(f"{variant}: apksigner 输出中取不到 64 位十六进制证书指纹，无法校验")
+                      elif cert != expected_cert:
+                          problems.append(f"{variant}: 签名证书 SHA-256 与 ANDROID_EXPECTED_CERT_SHA256 不一致（实际 {cert}）")
 
           (out / "SHA256SUMS").write_text("".join(f"{row[5]}  {row[3]}\n" for row in rows), encoding="utf-8")
           print("APK/manifest 校验结果：")
