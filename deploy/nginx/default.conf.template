@@ -94,7 +94,7 @@ server {
         proxy_send_timeout 3600s;
     }
 
-    # /health 会回显 catalog 错误原文（见 media_server main.go），仅供容器内探活；
+    # /health 对回环来源会回显 catalog 错误原文（见 media_server main.go），仅供容器内探活；
     # 公网精确路径拦截。/healthz 是公开探针，不在此拦截。
     location = /health {
         return 404;
