@@ -42,6 +42,13 @@ private fun biliError(where: String, code: Int, message: String?): String = when
 }
 
 /**
+ * WBI 签名失效类业务码:-352/-412 为风控校验类,-403 在签名链路中同样可能是签名/权限被拒。
+ * 命中时只允许强制刷新密钥重试一次(见 fetchView/fetchPlayUrl 的一次性重试),避免死循环。
+ */
+internal fun isWbiSignatureFailureCode(code: Int): Boolean =
+    code == -352 || code == -403 || code == -412
+
+/**
  * B 站官方 API 客户端:让 App 端拿到 catalog 的 bvid 后**自己**解析播放地址,
  * 避免 server 端做上游调用(限流 / 带宽压力 / 重复签名)。
  *
@@ -75,6 +82,9 @@ class BilibiliApi(
         cookieFields = fields
         if (fields.isNotEmpty()) {
             AppLog.i("Bili", "credentials updated: ${fields.size} field(s)")
+        } else {
+            // 凭据被服务端撤销后由调用方传入空 map,记录一次便于确认旧 Cookie 已清。
+            AppLog.i("Bili", "credentials cleared")
         }
     }
 
@@ -173,39 +183,64 @@ class BilibiliApi(
 
     // 调 B 站 view API 拿 bvid/cid/pages。
     private suspend fun fetchView(bvid: String): BiliViewResponse {
-        val keys = ensureWbiKeys()
-        val signed = signWbiParams(mapOf("bvid" to bvid), keys.first, keys.second)
-        val url = buildUrl("https://api.bilibili.com/x/web-interface/wbi/view", signed)
-        val payload = getJson<BiliViewResponse>(url)
-        val data = payload.data
-        if (data == null || data.bvid.isNullOrEmpty()) {
+        var retriedWithFreshKeys = false
+        while (true) {
+            val keys = ensureWbiKeys()
+            val signed = signWbiParams(mapOf("bvid" to bvid), keys.first, keys.second)
+            val url = buildUrl("https://api.bilibili.com/x/web-interface/wbi/view", signed)
+            val payload = getJson<BiliViewResponse>(url)
+            val data = payload.data
+            if (data != null && !data.bvid.isNullOrEmpty()) {
+                if ((data.cid ?: 0) == 0L) {
+                    AppLog.w("Bili", "view returned no cid: bvid=$bvid")
+                    throw BilibiliApiException("该视频已下架或暂时不可见")
+                }
+                return payload
+            }
+            // 签名失效类业务码:缓存密钥可能已被上游轮换,强制刷一次密钥后重试(仅一次防循环)。
+            if (!retriedWithFreshKeys && isWbiSignatureFailureCode(payload.code)) {
+                AppLog.w("Bili", "view signature failure code=${payload.code}, refreshing WBI keys and retrying once: bvid=$bvid")
+                invalidateWbiKeys()
+                retriedWithFreshKeys = true
+                continue
+            }
             // 技术细节只进日志:播放页会把异常 message 直接展示给电视用户,
             // "view 失败(-404): 啥都木有 (bvid=...)" 对用户不可读(与 legacy 一致)。
             AppLog.w("Bili", "view failed: code=${payload.code} bvid=$bvid")
             throw BilibiliApiException(biliError("view", payload.code, payload.message))
         }
-        if ((data.cid ?: 0) == 0L) {
-            AppLog.w("Bili", "view returned no cid: bvid=$bvid")
-            throw BilibiliApiException("该视频已下架或暂时不可见")
-        }
-        return payload
     }
 
     private suspend fun fetchPlayUrl(bvid: String, cid: Long, quality: Int): BiliPlayUrlResponse {
-        val keys = ensureWbiKeys()
-        val signed = signWbiParams(
-            mapOf(
-                "bvid" to bvid,
-                "cid" to cid.toString(),
-                "fnval" to "0",
-                "qn" to quality.toString(),
-                "fourk" to "1",
-            ),
-            keys.first,
-            keys.second,
-        )
-        val url = buildUrl("https://api.bilibili.com/x/player/wbi/playurl", signed)
-        return getJson<BiliPlayUrlResponse>(url)
+        var retriedWithFreshKeys = false
+        while (true) {
+            val keys = ensureWbiKeys()
+            val signed = signWbiParams(
+                mapOf(
+                    "bvid" to bvid,
+                    "cid" to cid.toString(),
+                    "fnval" to "0",
+                    "qn" to quality.toString(),
+                    "fourk" to "1",
+                ),
+                keys.first,
+                keys.second,
+            )
+            val url = buildUrl("https://api.bilibili.com/x/player/wbi/playurl", signed)
+            val payload = getJson<BiliPlayUrlResponse>(url)
+            if (payload.code == 0 || retriedWithFreshKeys || !isWbiSignatureFailureCode(payload.code)) {
+                return payload
+            }
+            // 与 fetchView 同口径:签名失效类业务码只强制刷密钥重试一次,防死循环。
+            AppLog.w("Bili", "playurl signature failure code=${payload.code}, refreshing WBI keys and retrying once: bvid=$bvid")
+            invalidateWbiKeys()
+            retriedWithFreshKeys = true
+        }
+    }
+
+    /** 置过期时间让下次 ensureWbiKeys 强制重拉 nav 密钥(签名失效重试入口)。 */
+    private fun invalidateWbiKeys() {
+        keyExpiryMillis = 0L
     }
 
     private suspend fun ensureWbiKeys(): Pair<String, String> {
@@ -277,7 +312,8 @@ class BilibiliApi(
                 return getJsonOnce<T>(url)
             } catch (e: IOException) {
                 if (attempt >= MAX_RETRIES) throw e
-                AppLog.w("Bili", "GET $url IO error, retry ${attempt + 1}/$MAX_RETRIES: ${e.message}")
+                // url 含 w_rid 签名参数,只记 host+path 不记查询串(redactUrl 丢弃整个 query)。
+                AppLog.w("Bili", "GET ${AppLog.redactUrl(url)} IO error, retry ${attempt + 1}/$MAX_RETRIES: ${e.message}")
                 delay(RETRY_BACKOFF_MS[attempt])
                 attempt++
             }

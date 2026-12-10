@@ -6,6 +6,7 @@ import com.example.mediacenter.data.AppUpdateInfo
 import com.example.mediacenter.data.MediaRepositoryHolder
 import com.example.mediacenter.log.AppLog
 import com.example.mediacenter.ui.update.UpdateDialogState
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -109,7 +110,14 @@ object AppUpdateHolder {
     suspend fun checkSuspend(): UpdateCheckResult {
         if (updateDownloading) return UpdateCheckResult.NoUpdate
         updateChecked = true
-        val result = manager.check()
+        val result = try {
+            manager.check()
+        } catch (e: CancellationException) {
+            // 页面级作用域取消(如设置页检查中途离开)会穿透到这里:必须回滚后重抛,
+            // 否则 updateChecked 永久为 true,本进程内 requestCheck 自动检查再不触发。
+            updateChecked = false
+            throw e
+        }
         if (result is UpdateCheckResult.UpdateAvailable) {
             _updateState.value = UpdateDialogState.Available(result.update)
         } else if (result is UpdateCheckResult.Failed) {

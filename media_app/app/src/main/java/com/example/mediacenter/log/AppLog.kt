@@ -23,10 +23,13 @@ object AppLog {
     private const val MAX_FILE_BYTES = 512L * 1024
     private val timeFormat = SimpleDateFormat("MM-dd HH:mm:ss.SSS", Locale.US)
 
-    // 敏感查询参数:值一律抹成 ***。覆盖签名代理地址(sig/url)、鉴权片段(token/secret)
-    // 与 B 站 WBI 签名参数(w_rid 签名值、wts 时间戳)。
+    // 敏感查询参数:值一律抹成 ***。覆盖签名代理地址(sig/url)、鉴权片段(token/secret)、
+    // B 站 WBI 签名参数(w_rid 签名值、wts 时间戳)与 CDN 签名参数
+    // (upsig/deadline/expire/auth_key/trid/orderid)。
+    // e= 为 bilibili CDN 的签名时效短参数:参数名只有一个字符,加进词表后任何 ?e=... 都会被抹:
+    // 误伤面仅是日志里一个名为 e 的普通参数值(诊断价值近乎为零),换取签名片段不落盘,取舍成立。
     private val sensitiveParam =
-        Regex("(?i)([?&](?:sig|signature|token|key|url|expires|exp|secret|w_rid|wts)=)[^&\\s\"]*")
+        Regex("(?i)([?&](?:sig|signature|token|key|url|expires|expire|exp|secret|w_rid|wts|upsig|deadline|e|auth_key|trid|orderid)=)[^&\\s\"]*")
 
     private val fileExecutor = Executors.newSingleThreadExecutor { runnable ->
         Thread(runnable, "AppLog-file").apply { isDaemon = true }
@@ -89,7 +92,11 @@ object AppLog {
     /** 抹掉签名地址里的 sig/token/url 等敏感片段,任意字符串可用。 */
     fun redact(text: String): String = sensitiveParam.replace(text) { "${it.groupValues[1]}***" }
 
-    /** 记录地址时优先使用:只保留 scheme://host/path,丢弃整个查询串。 */
+    /**
+     * 记录地址时优先使用:只保留 scheme://host/path,丢弃整个查询串。
+     * 调用方(日志里要记完整 URL 的点,如 BilibiliApi 重试日志)应优先用它,
+     * 而不是把原 URL 交给 [redact] 逐参数抹——整串查询丢弃天然不漏签名参数。
+     */
     fun redactUrl(url: String?): String {
         if (url.isNullOrBlank()) return "<none>"
         val q = url.indexOf('?')

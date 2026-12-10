@@ -108,10 +108,14 @@ class MediaRepository(
         if (now - lastCredentialsRefreshMs < CREDENTIALS_REFRESH_TTL_MS) return@withLock
         try {
             val response = api.credentials()
-            for (cred in response.credentials.orEmpty()) {
-                if (cred.provider == "bilibili" && cred.fields?.isNotEmpty() == true) {
-                    bilibiliApi.updateCredentials(cred.fields.orEmpty())
-                }
+            // 成功响应是凭据全量快照: bilibili 凭据缺失或 fields 为空即视为已被服务端撤销/
+            // 置空,必须清掉内存里的旧 Cookie,否则过期 Cookie 会一直被带到后续请求(撤销不生效)。
+            // 拉取失败(抛异常)时不走这条路,仍保留旧凭据降级可用。
+            val bilibiliCred = response.credentials.orEmpty().firstOrNull { it.provider == "bilibili" }
+            if (!bilibiliCred?.fields.isNullOrEmpty()) {
+                bilibiliApi.updateCredentials(bilibiliCred!!.fields.orEmpty())
+            } else {
+                bilibiliApi.updateCredentials(emptyMap())
             }
             // 只有成功才刷新 TTL:失败时下次调用会重试,不会卡在过期缓存上。
             lastCredentialsRefreshMs = now

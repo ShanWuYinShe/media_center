@@ -23,11 +23,20 @@ import okhttp3.Request
  */
 class YouTubeApi(
     private val mediaApi: MediaApi,
+    // 解析专用客户端:解析代理会等 vod_extractor 跑完 yt-dlp + Deno 挑战求解 + PO Token;
+    // 冷启动实测 25-30s 且服务端超时 70s,readTimeout 留 90s 作逐段判断,
+    // 再加 callTimeout 95s 整次调用总闸,防慢滴式响应绕过逐段超时无限续命。
     private val client: OkHttpClient = AppHttpClient.newBuilder()
-        // 解析代理会等 vod_extractor 跑完 yt-dlp + Deno 挑战求解 + PO Token；
-        // 冷启动实测 25–30s，服务端超时 70s，这里留到 90s。
         .connectTimeout(15, TimeUnit.SECONDS)
         .readTimeout(90, TimeUnit.SECONDS)
+        .callTimeout(95, TimeUnit.SECONDS)
+        .build(),
+    // 搜索专用客户端:与解析同连通栈,但整次调用收紧到 45s(callTimeout 是总闸,
+    // 不受逐段 readTimeout 续命影响),避免搜索页被慢响应无限占住。
+    private val searchClient: OkHttpClient = AppHttpClient.newBuilder()
+        .connectTimeout(15, TimeUnit.SECONDS)
+        .readTimeout(90, TimeUnit.SECONDS)
+        .callTimeout(45, TimeUnit.SECONDS)
         .build(),
     private val json: Json = Json {
         ignoreUnknownKeys = true
@@ -40,7 +49,7 @@ class YouTubeApi(
             query = mapOf("q" to query),
             headers = appTokenHeaders(),
         )
-        return execute(request)
+        return execute(request, searchClient)
     }
 
     /** 解析播放地址(直链多档 + 清晰度列表)。服务端解析失败时抛 IOException/ApiException。 */
@@ -50,7 +59,7 @@ class YouTubeApi(
             query = mapOf("id" to videoId),
             headers = appTokenHeaders(),
         )
-        val response = execute(request) { body ->
+        val response = execute(request, client) { body ->
             json.decodeFromString<YouTubeResolveResponse>(body)
         }
         return response.toPlaybackResult()
@@ -63,15 +72,15 @@ class YouTubeApi(
             emptyMap()
         }
 
-    private suspend inline fun <reified T> execute(request: Request): T =
-        execute(request) { body -> json.decodeFromString<T>(body) }
+    private suspend inline fun <reified T> execute(request: Request, client: OkHttpClient): T =
+        execute(request, client) { body -> json.decodeFromString<T>(body) }
 
-    private suspend fun <T> execute(request: Request, decode: (String) -> T): T {
-        val body = executeBody(request)
+    private suspend fun <T> execute(request: Request, client: OkHttpClient, decode: (String) -> T): T {
+        val body = executeBody(request, client)
         return withContext(Dispatchers.Default) { decode(body) }
     }
 
-    private suspend fun executeBody(request: Request): String = withContext(Dispatchers.IO) {
+    private suspend fun executeBody(request: Request, client: OkHttpClient): String = withContext(Dispatchers.IO) {
         val response = client.newCall(request).await()
         response.use {
             val body = it.body.string()
