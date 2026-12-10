@@ -88,10 +88,17 @@ class YouTubeApi(
     }
 
     private suspend fun executeBody(url: String, label: String): String {
+        // 明文禁令:MediaApi 的 HTTP 降级开关会经 resolveApiUrl 把本类 URL 切成 http,
+        // 而本类所有请求都带 X-App-Token——带 Token 时拒绝明文发出(与 MediaApi 的
+        // allowHttpFallback=false 同口径),宁可报错走上层重试,也不泄漏令牌。
+        val tokenHeaders = appTokenHeaders()
+        if (tokenHeaders.isNotEmpty() && HttpUrl.parse(url)?.scheme() == "http") {
+            throw IOException("安全连接失败，请检查网络后重试")
+        }
         val request = Request.Builder()
             .url(url)
             .apply {
-                appTokenHeaders().forEach { (k, v) -> header(k, v) }
+                tokenHeaders.forEach { (k, v) -> header(k, v) }
             }
             .get()
             .build()

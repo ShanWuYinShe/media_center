@@ -5,7 +5,6 @@ import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.net.ConnectivityManager
-import android.net.Network
 import android.os.Build
 import android.os.Bundle
 import android.os.Parcelable
@@ -95,10 +94,11 @@ class MainActivity : ComponentActivity() {
     internal var player: ExoPlayer? = null
     internal var currentPlayerUrl: String? = null
     // 网络恢复自动重试:legacy 目标是不稳定的旧 TV 盒子,断网→恢复后若停在错误页,
-    // 用户必须手动重试。注册 NetworkCallback,网络 onAvailable 且当前是错误态时自动 retry。
-    internal var networkCallback: ConnectivityManager.NetworkCallback? = null
+    // 用户必须手动重试。API 24+ 回调收进独立类(net/LegacyNetworkRestoreCallback.kt),
+    // 这里只持本工程接口引用,低版本设备不触达高版本类加载。
+    internal var networkRestoreHandle: com.example.mediacenter.net.NetworkRestoreHandle? = null
     // API 19~23 没有 registerDefaultNetworkCallback:用 CONNECTIVITY_ACTION 动态广播兜底,
-    // onDestroy 时注销(与 networkCallback 同一套守卫)。
+    // onDestroy 时注销(与 networkRestoreHandle 同一套生命周期)。
     internal var connectivityReceiver: BroadcastReceiver? = null
     // 播放页画面旋转。TV 本身不能像手机一样物理转屏,所以对“竖向编码但需要横看”的视频
     // 旋转播放器画面本身。自动恢复重建同一视频时保持手动选择;换视频后重新自动检测。
@@ -136,7 +136,7 @@ class MainActivity : ComponentActivity() {
     internal var playerErrorOverlay: View? = null
     // 当前错误遮罩对应的文案/标题/透明度(见 updatePlayerErrorOverlay):变化时重建。
     internal var playerErrorOverlayKey: PlayerErrorOverlayKey? = null
-    // 设置页创建的 Dialog(二次确认/日志阅读):onDestroy 统一 dismiss,避免 WindowLeaked。
+    // 页面弹窗统一登记集合(设置页 Dialogs.kt 全部弹窗):onDestroy 统一 dismiss,避免 WindowLeaked。
     // 弱引用集合:用户已正常关闭的弹窗不被 Activity 长期持有。
     internal val settingsDialogs: MutableSet<android.app.Dialog> =
         Collections.newSetFromMap(WeakHashMap<android.app.Dialog, Boolean>())
@@ -309,8 +309,9 @@ class MainActivity : ComponentActivity() {
             registerLegacyConnectivityReceiver(cm)
             return
         }
-        val cb = object : ConnectivityManager.NetworkCallback() {
-            override fun onAvailable(network: Network) {
+        try {
+            // 高版本回调类只在这个 ≥N 分支触达(见 net/LegacyNetworkRestoreCallback.kt)。
+            networkRestoreHandle = com.example.mediacenter.net.LegacyNetworkRestoreHandle.register(cm) {
                 runOnUiThread {
                     val s = currentState
                     if (s.error != null && s.items.isEmpty() && !s.loading) {
@@ -319,10 +320,6 @@ class MainActivity : ComponentActivity() {
                     }
                 }
             }
-        }
-        try {
-            cm.registerDefaultNetworkCallback(cb)
-            networkCallback = cb
         } catch (e: Exception) {
             AppLog.w("Net", "registerDefaultNetworkCallback failed: ${e.message}", e)
         }
@@ -386,16 +383,11 @@ class MainActivity : ComponentActivity() {
 
     override fun onDestroy() {
         AppLog.i("Activity", "onDestroy")
-        // registerNetworkRestore 只在 API 24+ 注册回调;注销也要同样守卫,
-        // 否则 unregisterNetworkCallback(API 21+)在更低版本上会崩。
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
-            networkCallback?.let { cb ->
-                runCatching {
-                    val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
-                    cm?.unregisterNetworkCallback(cb)
-                }
-                networkCallback = null
-            }
+        // 网络恢复回调只在 API 24+ 注册过(句柄非 null 即证明已注册,无需再判版本);
+        // unregisterNetworkCallback(API 21+)只在高版本类内部被调用,低版本走不到这里。
+        networkRestoreHandle?.let { handle ->
+            runCatching { handle.unregister() }
+            networkRestoreHandle = null
         }
         // API 19~23 的 CONNECTIVITY_ACTION 广播接收器:随 Activity 销毁注销,避免泄漏。
         connectivityReceiver?.let { receiver ->

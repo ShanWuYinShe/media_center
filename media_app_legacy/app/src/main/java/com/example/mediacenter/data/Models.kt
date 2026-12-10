@@ -91,13 +91,35 @@ data class VideoDetails(
     val playbackOptions: List<PlaybackOption> = emptyList(),
 )
 
+// 合集(如 B 站 ugc_season)元信息;total 是已审核剧集数量。与新版 media_app 同字段。
+@Serializable
+data class VideoCollectionInfo(
+    val id: String,
+    val title: String = "",
+    val total: Int = 0,
+)
+
+// /providers/{provider}/videos/{id}/collection 的响应:
+// items 只含已审核剧集,currentIndex 是当前视频在 items 中的下标(-1=不在队列)。
+@Serializable
+data class VideoCollectionResponse(
+    val collection: VideoCollectionInfo? = null,
+    val currentIndex: Int = -1,
+    val items: List<VideoSummary>? = null,
+)
+
 @Serializable
 data class PlaybackOption(
     val id: String,
     val kind: String,
     val label: String,
     val url: String,
+    // 多段 durl(B 站个别老视频):按顺序拼接播放;单段时为 null。与新版同字段。
+    val segments: List<String>? = null,
     val audioUrl: String? = null,
+    // 音视频分离时音轨的容器类型(audio/mp4、audio/webm);字段名与新版/服务端一致,
+    // 服务端 youtube 解析下发,播放建源时用于音频 MediaItem 的 mimeType。
+    val audioMimeType: String? = null,
     val mimeType: String? = null,
     val headers: Map<String, String> = emptyMap(),
     val qn: Int = 0,

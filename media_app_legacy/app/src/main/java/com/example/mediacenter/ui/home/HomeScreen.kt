@@ -88,7 +88,12 @@ internal fun MainActivity.renderHome(state: MediaUiState) {
             if (!focusRestoreRegistered && focusTarget == target) {
                 focusRestoreRegistered = true
                 view.post {
-                    if (view.requestFocus() && pendingHomeFocus == target) {
+                    // post 延迟到下一帧:期间视图可能已被重建移除,或用户已有了更新的明确焦点目标,
+                    // 两种情况都不该再抢焦点(更新的目标由其所属恢复路径负责落焦)。
+                    val supersededByNewerTarget = pendingHomeFocus != null && pendingHomeFocus != target
+                    if (!supersededByNewerTarget && view.isAttachedToWindow &&
+                        view.requestFocus() && pendingHomeFocus == target
+                    ) {
                         pendingHomeFocus = null
                     }
                 }

@@ -48,7 +48,7 @@ class MediaCenterApp : MultiDexApplication() {
         )
         // TLS 初始化:安装 Conscrypt(BoringSSL,官方支持 API 19+)+ 把内置的
         // GTS Root R4(4.4.2 系统信任库缺失,但媒体服务器链锚定它)并进信任库,
-        // 构建"校验优先 + soft-fail"的 TrustManager(见 AppHttpClient 类注释)。
+        // 构建 fail-closed 的 TrustManager(校验失败拒绝连接,见 AppHttpClient 类注释)。
         // 必须在任何网络请求之前完成,否则 OkHttp / HttpsURLConnection 用的仍是
         // 平台默认 TLS——Android 4.4.2 的老 TLS 栈(OpenSSL 1.0.1)与 Cloudflare
         // 等现代服务器握手失败(缺 TLS 1.2 默认启用 / 现代套件 / GTS 根)。

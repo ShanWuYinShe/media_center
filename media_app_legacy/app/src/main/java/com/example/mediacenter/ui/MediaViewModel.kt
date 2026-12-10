@@ -17,7 +17,9 @@ import com.example.mediacenter.data.PlaybackResult
 import com.example.mediacenter.data.ProviderInfo
 import com.example.mediacenter.data.SearchHistory
 import com.example.mediacenter.data.SearchHistoryCore
+import com.example.mediacenter.data.parsePageId
 import com.example.mediacenter.data.playbackStorageKey
+import com.example.mediacenter.data.VideoCollectionResponse
 import com.example.mediacenter.data.VideoDetails
 import com.example.mediacenter.MediaCenterApp
 import com.example.mediacenter.data.VideoSummary
@@ -150,9 +152,86 @@ class MediaViewModel(private val repository: MediaRepositoryApi) : ViewModel() {
     // 播放地址预取缓存:列表可见视频在后台提前解析,用户点详情时直接可用。
     // LRU 有上限:长时间浏览多个分类后纯 Java 对象持续累积,低堆老盒子有 OOM 风险
     // (插入顺序 LinkedHashMap,超限淘汰最早插入的条目)。
-    private val playbackCache = object : LinkedHashMap<String, PlaybackResult>(16, 0.75f, false) {
-        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, PlaybackResult>?): Boolean =
+    // 条目带拉取时间戳:直链签名有时效,超过 PlaybackCacheTtlMs(5 分钟,与新版
+    // PlaybackPrefetcher 同口径)不再复用,避免把过期 URL 原样还给播放器反复失败。
+    private data class PlaybackCacheEntry(val result: PlaybackResult, val fetchedAtMs: Long)
+
+    private val playbackCache = object : LinkedHashMap<String, PlaybackCacheEntry>(16, 0.75f, false) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, PlaybackCacheEntry>?): Boolean =
             size > MaxPlaybackCacheEntries
+    }
+
+    /** 取未过期的预取结果;过期条目就地清除(含去重集,允许后续重新预取),返回 null。 */
+    private fun freshCachedPlayback(videoId: String): PlaybackResult? {
+        val entry = playbackCache[videoId] ?: return null
+        if (System.currentTimeMillis() - entry.fetchedAtMs > PlaybackCacheTtlMs) {
+            playbackCache.remove(videoId)
+            prefetchedPlaybackIds.remove(videoId)
+            return null
+        }
+        return entry.result
+    }
+
+    private fun putCachedPlayback(videoId: String, result: PlaybackResult) {
+        playbackCache[videoId] = PlaybackCacheEntry(result, System.currentTimeMillis())
+    }
+
+    /** 解析失败/手动重试时清掉该视频的预取条目,避免反复拿到同一批失效直链。 */
+    private fun invalidateCachedPlayback(videoId: String) {
+        playbackCache.remove(videoId)
+        prefetchedPlaybackIds.remove(videoId)
+    }
+
+    // 合集队列(服务端已过滤为 approved 剧集,顺序即连播顺序):起播时拉取并缓存,
+    // playNext/playPrevious 优先按它推进,拉不到/不在队列里回落列表顺序。与新版
+    // PlayerViewModel.loadCollection + PlaybackCollection 同语义的最小实现。
+    private var collectionJob: Job? = null
+    private var collectionItems: List<VideoSummary> = emptyList()
+    private var collectionCurrentIndex: Int = -1
+
+    /** 当前视频在合集队列中的下标(bvid 按 base 比对,兼容 bvid_pN 目录条);不在队列里返回 -1。 */
+    private fun collectionIndexOf(videoId: String): Int {
+        if (collectionItems.isEmpty()) return -1
+        val base = collectionBaseId(videoId)
+        val stored = collectionCurrentIndex
+        if (stored in collectionItems.indices && collectionBaseId(collectionItems[stored].id) == base) {
+            return stored
+        }
+        return collectionItems.indexOfFirst { collectionBaseId(it.id) == base }
+    }
+
+    private fun collectionBaseId(videoId: String): String =
+        if (repository.currentProvider == "bilibili") parsePageId(videoId).first else videoId
+
+    /**
+     * 并行拉取当前视频的合集队列(失败静默:队列保持原样,续播回落列表顺序)。
+     * 快速连播/切集时取消上一轮的请求,迟到响应按请求视频 id 校验后丢弃。
+     */
+    private fun loadCollectionFor(videoId: String) {
+        collectionJob?.cancel()
+        collectionJob = viewModelScope.launch {
+            try {
+                val response = repository.collectionFor(collectionBaseId(videoId))
+                val currentId = mutableState.value.playingVideo?.id ?: mutableState.value.selected?.id
+                if (currentId == null || collectionBaseId(currentId) != collectionBaseId(videoId)) {
+                    return@launch
+                }
+                val items = response.items.orEmpty()
+                if (response.collection == null || items.isEmpty()) {
+                    collectionItems = emptyList()
+                    collectionCurrentIndex = -1
+                    return@launch
+                }
+                collectionItems = items
+                collectionCurrentIndex =
+                    response.currentIndex.takeIf { it in items.indices } ?: collectionIndexOf(videoId)
+                AppLog.i("Playback", "collection loaded: ${response.collection.title} (${items.size} episodes)")
+            } catch (error: CancellationException) {
+                throw error
+            } catch (error: Exception) {
+                AppLog.w("Playback", "load collection failed: ${error.message}", error)
+            }
+        }
     }
     // 已预取 id 集合(去重用),同样设上限:超限后旧 id 被淘汰,
     // 对应视频滚动回可视区时会重新预取(可接受)。
@@ -244,7 +323,7 @@ class MediaViewModel(private val repository: MediaRepositoryApi) : ViewModel() {
                         sem.withPermit {
                             runCatchingCancellable { repository.playbackOptions(details) }
                                 .onSuccess { result ->
-                                    playbackCache[video.id] = result
+                                    putCachedPlayback(video.id, result)
                                     prefetchedPlaybackIds.add(video.id)
                                     // 预取 id 集上限:淘汰最早记录,避免无限膨胀
                                     while (prefetchedPlaybackIds.size > MaxPrefetchedIds) {
@@ -289,9 +368,10 @@ class MediaViewModel(private val repository: MediaRepositoryApi) : ViewModel() {
      * 读文件失败/过期/损坏都静默忽略,不影响原有启动流程。
      */
     private suspend fun restoreHomeSnapshot(): Boolean {
+        // Loaded.snapshot 是要展示的快照;stale 时同样展示,后面的静默刷新会保证最终一致(SWR)。
         val snapshot = runCatchingCancellable {
             withContext(Dispatchers.IO) { repository.loadHomeSnapshot() }
-        }.getOrNull() ?: return false
+        }.getOrNull()?.snapshot ?: return false
         if (snapshot.provider != repository.currentProvider ||
             snapshot.categories.isEmpty() ||
             snapshot.items.isEmpty()
@@ -505,6 +585,9 @@ class MediaViewModel(private val repository: MediaRepositoryApi) : ViewModel() {
         categoryId: String? = mutableState.value.selectedCategoryId,
         // 冷启动快照已渲染时以静默方式刷新:不闪加载态、失败保留快照内容。
         silent: Boolean = false,
+        // 首屏总预算截止时刻(仅 loadCategoriesAndSearch 的首次调用传入):
+        // 分类阶段用掉一部分后,首屏视频请求只剩剩余预算,到点落错误态停手。
+        deadlineAtMs: Long? = null,
     ) {
         val startedAtMs = System.currentTimeMillis()
         val current = mutableState.value
@@ -563,6 +646,16 @@ class MediaViewModel(private val repository: MediaRepositoryApi) : ViewModel() {
             var attempt = 0
             while (true) {
                 val isSilent = silent || mutableState.value.isContentScreen
+                // 首屏总预算到点:不再发起/重试请求,直接落"加载超时"(静默刷新时保留快照原地不动)。
+                if (deadlineAtMs != null && System.currentTimeMillis() >= deadlineAtMs) {
+                    if (!isSilent) {
+                        mutableState.update { state ->
+                            if (state.isContentScreen) state
+                            else state.copy(loading = false, autoRetrying = false, error = "加载超时，请检查网络后重试")
+                        }
+                    }
+                    return@launch
+                }
                 mutableState.update {
                     if (isSilent || it.isContentScreen) {
                         it.copy(loadMoreError = null)
@@ -590,7 +683,17 @@ class MediaViewModel(private val repository: MediaRepositoryApi) : ViewModel() {
                     }
                 }
                 runCatchingCancellable {
-                    repository.search(query, effectiveCategoryId, page = 1, pageSize = PageSize)
+                    // 首屏总预算:到点由 withTimeoutOrNull 取消在飞请求(MediaApi 的
+                    // OkHttp Call 会被 invokeOnCancellation 取消),不再被其内部
+                    // 3 次重试拖出预算;超时按普通 IOException 走下面的失败分支。
+                    if (deadlineAtMs == null) {
+                        repository.search(query, effectiveCategoryId, page = 1, pageSize = PageSize)
+                    } else {
+                        val remainingMs = deadlineAtMs - System.currentTimeMillis()
+                        withTimeoutOrNull(remainingMs.coerceAtLeast(1L)) {
+                            repository.search(query, effectiveCategoryId, page = 1, pageSize = PageSize)
+                        } ?: throw IOException("加载超时，请检查网络后重试")
+                    }
                 }
                     .onSuccess { response ->
                         // 关键词搜索一般不分页;例外是 bilibili 全站实时搜索(服务端按页代理
@@ -644,6 +747,15 @@ class MediaViewModel(private val repository: MediaRepositoryApi) : ViewModel() {
                     .onFailure { error ->
                         if (isSilent) {
                             AppLog.w("Search", "silent refresh failed: ${error.message}", error)
+                            return@launch
+                        }
+                        // 总预算已到点:不再自动重试(下一次验证失败就无限循环),
+                        // 直接落确定的超时错误态,之后靠网络恢复回调/手动重试恢复。
+                        if (deadlineAtMs != null && System.currentTimeMillis() >= deadlineAtMs) {
+                            mutableState.update { state ->
+                                if (state.isContentScreen) state
+                                else state.copy(loading = false, autoRetrying = false, error = "加载超时，请检查网络后重试")
+                            }
                             return@launch
                         }
                         if (attempt < MAX_SEARCH_AUTO_RETRIES && isAutoRetryable(error)) {
@@ -1047,7 +1159,8 @@ class MediaViewModel(private val repository: MediaRepositoryApi) : ViewModel() {
             }
             val details = repository.details(video)
             // 如果列表预取已缓存该视频的播放地址,直接写入 selected。
-            val cached = playbackCache[video.id]
+            // 只认未过期条目(5 分钟 TTL):过期直链签名多已失效,按未命中重新解析。
+            val cached = freshCachedPlayback(video.id)
             if (cached != null) {
                 // 缓存命中必须同时回填当前 qn 与可用清晰度:否则 play() 发现
                 // stream.qn != currentPlaybackQn(0) 会再解析一次(多等 1~10s),
@@ -1111,6 +1224,8 @@ class MediaViewModel(private val repository: MediaRepositoryApi) : ViewModel() {
                     }
                 }
                 .onFailure { error ->
+                    // 解析失败说明缓存里的直链大概率已失效:清条目,下次进详情重新解析。
+                    invalidateCachedPlayback(details.id)
                     mutableState.update { state ->
                         if (state.selected?.id != details.id) return@update state
                         state.copy(
@@ -1147,6 +1262,8 @@ class MediaViewModel(private val repository: MediaRepositoryApi) : ViewModel() {
             AppLog.w("Playback", "play() called with selected==null, ignoring to avoid unrecoverable state")
             return
         }
+        // 起播时并行拉合集队列:与播放解析互不阻塞,失败静默回落列表续播语义。
+        loadCollectionFor(selected.id)
         // 选不同清晰度时重新请求 playurl,使用 durl(完整 MP4)播放
         if (stream.qn > 0 && stream.qn != currentPlaybackQn) {
             switchQuality(selected, stream, video)
@@ -1330,6 +1447,9 @@ class MediaViewModel(private val repository: MediaRepositoryApi) : ViewModel() {
         val failedOption = current.playing
         val fallbackSelected = current.selected
             ?: current.playingVideo?.toPlaybackFailureDetails(failedOption)
+        // 播放失败先清该视频的预取条目:恢复流程会重新解析拿新鲜直链,
+        // 不能让旧条目在恢复成功后又被下一次进详情复用回去。
+        fallbackSelected?.let { invalidateCachedPlayback(it.id) }
         // 短期 URL 失效 / 瞬时 5xx / CDN 断流且仍有恢复额度时,自动刷新播放地址
         // 并尝试切换清晰度续播,不打断用户;额度耗尽或非瞬时错误才落到错误态。
         if (recoverable && fallbackSelected != null && failedOption != null &&
@@ -1474,6 +1594,8 @@ class MediaViewModel(private val repository: MediaRepositoryApi) : ViewModel() {
 
     fun refreshSelectedPlayback() {
         val selected = mutableState.value.selected ?: return
+        // 手动重试先清预取条目:必须拿新鲜直链,否则重试可能原样命中失效缓存。
+        invalidateCachedPlayback(selected.id)
         detailsJob?.cancel()
         recoveryJob?.cancel()
         detailsJob = viewModelScope.launch {
@@ -1481,6 +1603,8 @@ class MediaViewModel(private val repository: MediaRepositoryApi) : ViewModel() {
             runCatchingCancellable { repository.playbackOptions(selected) }
                 .onSuccess { result ->
                     val options = result.options
+                    // 手动重试拿到的是新鲜直链:回填缓存并刷新时间戳,供切页/续播复用。
+                    if (options.isNotEmpty()) putCachedPlayback(selected.id, result)
                     mutableState.update { state ->
                         if (state.selected?.id != selected.id) {
                             state.copy(loading = false)
@@ -1519,7 +1643,7 @@ class MediaViewModel(private val repository: MediaRepositoryApi) : ViewModel() {
         val curId = current.playingVideo?.id ?: current.selected?.id ?: return
         val items = current.items
         // 多P切页:优先用 UI state 的 currentPages(权威来源),回退到预取缓存。
-        val pages = current.currentPages ?: playbackCache[curId]?.pages
+        val pages = current.currentPages ?: freshCachedPlayback(curId)?.pages
         if (pages != null && pages.totalPages > 1) {
             val nextPage = pages.currentPage + 1
             if (nextPage < pages.totalPages) {
@@ -1527,6 +1651,17 @@ class MediaViewModel(private val repository: MediaRepositoryApi) : ViewModel() {
                 switchPlaybackPage(curId, nextPage, pages)
                 return
             }
+        }
+        // 合集优先:当前视频在合集队列里时按服务端剧集顺序推进(优先于目录列表顺序);
+        // 不在队列里(未入合集/拉取失败)才回落列表续播。队列里已是最后一集时同样
+        // 回落列表下一个,保持 legacy 自动连播不断档(与新版"到尾停住"的差异取舍)。
+        val cIdx = collectionIndexOf(curId)
+        if (cIdx >= 0 && cIdx + 1 < collectionItems.size) {
+            collectionCurrentIndex = cIdx + 1
+            pendingAutoAdvanceFromId = null
+            AppLog.i("Nav", "playNext -> collection episode ${cIdx + 2}/${collectionItems.size} for $curId")
+            playVideoAt(cIdx + 1, collectionItems, prefetchNextPage = false)
+            return
         }
         // 多P已播完或单P视频:跳到列表下一个视频。
         val idx = items.indexOfFirst { it.id == curId }
@@ -1552,7 +1687,7 @@ class MediaViewModel(private val repository: MediaRepositoryApi) : ViewModel() {
         val curId = current.playingVideo?.id ?: current.selected?.id ?: return
         val items = current.items
         // 多P切页:优先用 UI state 的 currentPages(权威来源),回退到预取缓存。
-        val pages = current.currentPages ?: playbackCache[curId]?.pages
+        val pages = current.currentPages ?: freshCachedPlayback(curId)?.pages
         if (pages != null && pages.totalPages > 1) {
             val prevPage = pages.currentPage - 1
             if (prevPage >= 0) {
@@ -1560,6 +1695,15 @@ class MediaViewModel(private val repository: MediaRepositoryApi) : ViewModel() {
                 switchPlaybackPage(curId, prevPage, pages)
                 return
             }
+        }
+        // 合集优先于列表上一个(与 playNext 对称):队列里有前一集就按合集顺序回退。
+        val cIdx = collectionIndexOf(curId)
+        if (cIdx > 0) {
+            collectionCurrentIndex = cIdx - 1
+            pendingAutoAdvanceFromId = null
+            AppLog.i("Nav", "playPrevious -> collection episode $cIdx/${collectionItems.size} for $curId")
+            playVideoAt(cIdx - 1, collectionItems, prefetchNextPage = false)
+            return
         }
         // 多P已在第一集或单P视频:跳到列表上一个视频。
         val idx = items.indexOfFirst { it.id == curId }
@@ -1576,7 +1720,9 @@ class MediaViewModel(private val repository: MediaRepositoryApi) : ViewModel() {
      */
     private fun switchPlaybackPage(bvid: String, pageIndex: Int, pages: PlaybackPages) {
         val updatedPages = pages.copy(currentPage = pageIndex)
-        playbackCache[bvid]?.let { cached -> playbackCache[bvid] = cached.copy(pages = updatedPages) }
+        playbackCache[bvid]?.let { cached ->
+            playbackCache[bvid] = cached.copy(result = cached.result.copy(pages = updatedPages))
+        }
         playbackSession++
         detailsJob?.cancel()
         recoveryJob?.cancel()
@@ -1663,6 +1809,8 @@ class MediaViewModel(private val repository: MediaRepositoryApi) : ViewModel() {
                                 availableQualities = qualities,
                             )
                         }
+                        // 起播成功后拉合集队列(切集进来的视频同样适用),供下一次续播按合集顺序推进。
+                        loadCollectionFor(nextVideo.id)
                     }
                 }
                 .onFailure { error ->
@@ -1695,6 +1843,10 @@ class MediaViewModel(private val repository: MediaRepositoryApi) : ViewModel() {
         categoryPrefetchInFlight.clear()
         categoryListCache.clear()
         playbackCache.clear()
+        // 合集队列按 provider 存的:切源后旧队列作废,避免按错源的剧集顺序续播。
+        collectionJob?.cancel()
+        collectionItems = emptyList()
+        collectionCurrentIndex = -1
         prefetchedPlaybackIds.clear()
         pendingAutoAdvanceFromId = null
         pendingCategoryId = null
@@ -1905,7 +2057,9 @@ class MediaViewModel(private val repository: MediaRepositoryApi) : ViewModel() {
                             },
                         )
                     }
-                    search(mutableState.value.query, silent = silentRefresh)
+                    // 同一首屏总预算:分类阶段剩多少时间,首屏视频请求就剩多少,
+                    // 不再让 search 内部重试把"最多约 20s"拖成数分钟。
+                    search(mutableState.value.query, silent = silentRefresh, deadlineAtMs = deadlineAtMs)
                     return@launch
                 }
                 val error = categoriesResult.exceptionOrNull()
@@ -1992,6 +2146,10 @@ private const val PREFETCH_CONCURRENCY = 2
 // 低堆(老盒子常见 128MB 堆)场景下避免 OOM。超限按插入顺序淘汰最旧条目。
 private const val MaxCategoryCacheEntries = 24
 private const val MaxPlaybackCacheEntries = 32
+
+// 播放地址缓存有效期:5 分钟(与新版 PlaybackPrefetcher.TTL_MS 同口径)。
+// 直链签名过期后复用只会反复播放失败;过期条目在使用时清除并重新解析。
+private const val PlaybackCacheTtlMs = 5 * 60 * 1000L
 private const val MaxPrefetchedIds = 128
 
 

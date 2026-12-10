@@ -24,6 +24,9 @@ import com.google.android.exoplayer2.MediaItem
 import com.google.android.exoplayer2.PlaybackException
 import com.google.android.exoplayer2.Player
 import com.google.android.exoplayer2.source.DefaultMediaSourceFactory
+import com.google.android.exoplayer2.source.ConcatenatingMediaSource
+import com.google.android.exoplayer2.source.MediaSource
+import com.google.android.exoplayer2.source.MergingMediaSource
 import com.google.android.exoplayer2.ui.AspectRatioFrameLayout
 import com.google.android.exoplayer2.upstream.DefaultHttpDataSource
 import com.google.android.exoplayer2.video.VideoSize
@@ -149,6 +152,15 @@ internal fun MainActivity.renderPlayer(state: MediaUiState) {
         }
         var builtPlayer: ExoPlayer? = null
         try {
+            // 先建 factory 并留引用:多段拼接/音轨合流时要用它给每个子 MediaItem 建源,
+            // 与单流路径共用同一条(磁盘缓存)数据源栈,而不是绕过缓存另起炉灶。
+            val mediaSourceFactory = DefaultMediaSourceFactory(
+                // 播放数据源套媒体磁盘缓存:预取的首段命中读磁盘,首播
+                // write-through 边播边写,重看/续播直接命中(见
+                // LegacyPlaybackMediaCache);缓存异常自动回退 dataSourceFactory。
+                LegacyPlaybackMediaCache.cacheDataSourceFactory(this, dataSourceFactory),
+            )
+                .setLoadErrorHandlingPolicy(playbackLoadErrorHandlingPolicy)
             builtPlayer = ExoPlayer.Builder(this)
                 // 起播缓冲调优:默认 bufferForPlayback=2.5s,老盒子解析完还要再等缓冲;
                 // 降到 1.2s 起播、重缓冲 3s(min/max 仍 15s/50s),优先保证"点了就出画"。
@@ -157,15 +169,7 @@ internal fun MainActivity.renderPlayer(state: MediaUiState) {
                         .setBufferDurationsMs(15_000, 50_000, 1_200, 3_000)
                         .build(),
                 )
-                .setMediaSourceFactory(
-                    DefaultMediaSourceFactory(
-                        // 播放数据源套媒体磁盘缓存:预取的首段命中读磁盘,首播
-                        // write-through 边播边写,重看/续播直接命中(见
-                        // LegacyPlaybackMediaCache);缓存异常自动回退 dataSourceFactory。
-                        LegacyPlaybackMediaCache.cacheDataSourceFactory(this, dataSourceFactory),
-                    )
-                        .setLoadErrorHandlingPolicy(playbackLoadErrorHandlingPolicy),
-                )
+                .setMediaSourceFactory(mediaSourceFactory)
                 // 交给 ExoPlayer 管理音频焦点:被系统提示音/其他应用抢占焦点时自动暂停或压低,
                 // 焦点恢复后续播,避免长时间播放被抢焦点后"没声音";同时在耳机/音频路由断开
                 // (becoming noisy)时暂停,符合 TV/移动端音频惯例。
@@ -186,7 +190,43 @@ internal fun MainActivity.renderPlayer(state: MediaUiState) {
                     .setUri(playbackUrl)
                     .setMimeType(playbackMimeType(stream.mimeType))
                     .build()
-                setMediaItem(mediaItem, seekPos)
+                // 多段 durl(B 站个别老视频按时间切片):每段单独建源再串联,
+                // 只播第一段会把后半截截断(与新版 ConcatenatingMediaSource 同口径)。
+                val segmentUrls = stream.segments.orEmpty()
+                    .mapNotNull { it.takeIf(String::isNotBlank) }
+                    .distinct()
+                val audioUrl = stream.audioUrl?.takeIf { it.isNotBlank() }
+                // 视频侧源(null=走下方单流 setMediaItem 老路径):
+                // 多段用拼接源;分离音轨时单视频流也要经 factory 建源才能与音频合流。
+                val videoSource: MediaSource? = when {
+                    segmentUrls.size > 1 -> ConcatenatingMediaSource(
+                        *segmentUrls.map { segmentUrl ->
+                            mediaSourceFactory.createMediaSource(
+                                MediaItem.Builder()
+                                    .setUri(segmentUrl)
+                                    .setMimeType(playbackMimeType(stream.mimeType))
+                                    .build(),
+                            )
+                        }.toTypedArray(),
+                    )
+                    audioUrl != null -> mediaSourceFactory.createMediaSource(mediaItem)
+                    else -> null
+                }
+                if (videoSource == null) {
+                    setMediaItem(mediaItem, seekPos)
+                } else {
+                    // YouTube 1080P+ 为纯视频+纯音频分离流:合流播放(与新版
+                    // PlaybackMediaSourceFactory 的 MergingMediaSource 同口径);
+                    // 音轨 mimeType 用服务端下发的 audioMimeType,缺失时不设让提取器嗅探。
+                    val mergedSource: MediaSource = if (audioUrl != null) {
+                        val audioBuilder = MediaItem.Builder().setUri(audioUrl)
+                        stream.audioMimeType?.takeIf { it.isNotBlank() }?.let { audioBuilder.setMimeType(it) }
+                        MergingMediaSource(videoSource, mediaSourceFactory.createMediaSource(audioBuilder.build()))
+                    } else {
+                        videoSource
+                    }
+                    setMediaSource(mergedSource, seekPos)
+                }
                 repeatMode = Player.REPEAT_MODE_OFF
                 playWhenReady = true
                 addListener(object : Player.Listener {

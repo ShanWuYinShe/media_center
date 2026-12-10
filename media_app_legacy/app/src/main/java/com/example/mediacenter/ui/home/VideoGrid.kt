@@ -226,15 +226,19 @@ private const val VIDEO_VIEW_CACHE_SIZE = 6
                 } else if (oldItems.size > newItems.size) {
                     notifyItemRangeRemoved(common, oldItems.size - common)
                 }
-                return
+            } else {
+                val insertedCount = newItems.size - oldItems.size
+                if (insertedCount > 0) {
+                    notifyItemRangeInserted(oldItems.size, insertedCount)
+                }
             }
-            val insertedCount = newItems.size - oldItems.size
-            if (insertedCount > 0) {
-                notifyItemRangeInserted(oldItems.size, insertedCount)
-            }
+            // footer 通知必须无条件后置:此前非前缀分支直接 return,canLoadMore 同时翻转时
+            // itemCount 变化与通知不匹配,RecyclerView 会抛 Inconsistency detected。
+            // 视频列表通知执行后旧 footer 已被移动到新末尾(items.size),以下位置均按新列表算。
             when {
                 oldCanLoadMore && newCanLoadMore -> {
-                    if (insertedCount > 0 || oldLoadingMore != newLoadingMore || oldLoadMoreError != newLoadMoreError) {
+                    val sizeChanged = oldItems.size != newItems.size
+                    if (sizeChanged || oldLoadingMore != newLoadingMore || oldLoadMoreError != newLoadMoreError) {
                         notifyItemChanged(items.size)
                     }
                 }
@@ -553,7 +557,13 @@ private const val VIDEO_VIEW_CACHE_SIZE = 6
                 if (target != null && target.id == video.id) {
                     pendingFocusTarget = null
                     card.post {
-                        if (card.requestFocus()) activity.pendingHomeFocus = null
+                        // post 执行时本卡可能已被回收重绑(快速滚动/切类):先核对当前绑定仍是目标
+                        // 视频且卡仍在窗内,否则把待恢复目标还回去等下一次 bind,绝不把焦点抢给错卡。
+                        if (boundVideo?.id == target.id && card.isAttachedToWindow) {
+                            if (card.requestFocus()) activity.pendingHomeFocus = null
+                        } else if (pendingFocusTarget == null) {
+                            pendingFocusTarget = target
+                        }
                     }
                 }
             }

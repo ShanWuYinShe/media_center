@@ -29,6 +29,8 @@ import kotlin.coroutines.resumeWithException
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import okhttp3.Call
@@ -55,6 +57,25 @@ class AppUpdateManager(
     private val onInstallFailed: (String) -> Unit = {},
 ) {
     private val client: OkHttpClient by lazy { injectedClient ?: AppHttpClient.shared }
+
+    private companion object {
+        // 进程级共享:与新版同口径——多实例并发下载同一版本会对同一 .part 文件并发
+        // 截断互写,双双 sha256 失败。实例级锁不互斥,故放 companion。
+        val downloadMutex = Mutex()
+    }
+
+    // 下载专用 client:禁用重定向——同源 host 校验只看 manifest.apkUrl,若跟随
+    // 302 到外域即被绕过(本服务不依赖重定向下发 APK)。派生共享连接池。
+    // APK 是长连接:shared 的默认读超时(约 10s)在弱网/CDN 抖动时误杀正常下载,
+    // 放宽到 60s(仅此客户端)。OkHttp 3.12 API 面与新版一致(followRedirects 等)。
+    private val downloadClient: OkHttpClient by lazy {
+        client.newBuilder()
+            .connectTimeout(20, TimeUnit.SECONDS)
+            .readTimeout(60, TimeUnit.SECONDS)
+            .followRedirects(false)
+            .followSslRedirects(false)
+            .build()
+    }
     private var installReceiver: BroadcastReceiver? = null
     // 安装结果广播的兜底注销时限:用户取消安装/系统吞掉结果时,receiver 不能
     // 一直挂到进程结束;超时后自行注销(再次安装时先注销旧 receiver)。
@@ -104,7 +125,20 @@ class AppUpdateManager(
     suspend fun download(
         update: AppUpdateInfo,
         onProgress: (Float) -> Unit = {},
+    ): UpdateDownloadResult = downloadMutex.withLock { downloadWithRetries(update, onProgress) }
+
+    private suspend fun downloadWithRetries(
+        update: AppUpdateInfo,
+        onProgress: (Float) -> Unit,
     ): UpdateDownloadResult {
+        // 同源校验前置(与新版 validateApkUrlHost 同口径):不合法直接失败,
+        // 不走下面的多次重试(重试结果必然一样,只白等退避)。
+        try {
+            validateApkUrlHost(update)
+        } catch (error: IllegalStateException) {
+            AppLog.w("Update", "refusing apk download: ${error.message}")
+            return UpdateDownloadResult.Failed("下载更新失败：更新地址不受信任")
+        }
         onProgress(0f)
         var lastError: Throwable? = null
         for (attempt in 0 until DOWNLOAD_MAX_ATTEMPTS) {
@@ -132,6 +166,14 @@ class AppUpdateManager(
         }
         AppLog.w("Update", "download failed after $DOWNLOAD_MAX_ATTEMPTS attempts", lastError)
         return UpdateDownloadResult.Failed("下载更新失败：${friendlyNetworkMessage(lastError)}")
+    }
+
+    /** apkUrl 必须是 https 且 host 与 API 基址一致;不满足视为投毒,拒绝下载(fail-closed,与新版一致)。 */
+    private fun validateApkUrlHost(update: AppUpdateInfo) {
+        val expectedHost = runCatching { api.baseUrl.toUri().host }.getOrNull()
+        apkUrlRejectionReason(expectedHost, update.apkUrl)?.let { reason ->
+            throw IllegalStateException(reason)
+        }
     }
 
     private suspend fun downloadAndVerify(
@@ -214,7 +256,7 @@ class AppUpdateManager(
      */
     private suspend fun awaitDownload(request: Request, consume: (Response) -> Unit) {
         suspendCancellableCoroutine<Unit> { continuation ->
-            val call = client.newCall(request)
+            val call = downloadClient.newCall(request)
             continuation.invokeOnCancellation { call.cancel() }
             call.enqueue(object : Callback {
                 override fun onFailure(call: Call, e: IOException) {
@@ -526,6 +568,23 @@ sealed class InstallLaunchResult {
     object Started : InstallLaunchResult()
     object NeedsPermission : InstallLaunchResult()
     data class Failed(val message: String) : InstallLaunchResult()
+}
+
+/**
+ * 更新包地址同源校验(纯逻辑,JVM 可测):返回拒绝原因(null=放行)。
+ * 与新版 media_app 的 validateApkUrlHost 同口径:基址 host 未知 fail-closed;
+ * scheme 必须 https;apk host 非空时必须与基址 host 一致(忽略大小写)。
+ * 用 java.net.URI 而非 Android Uri 以便在 JVM 单测中直接验证。
+ */
+internal fun apkUrlRejectionReason(expectedHost: String?, apkUrl: String): String? {
+    if (expectedHost.isNullOrEmpty()) return "api base url host unknown"
+    val uri = runCatching { java.net.URI(apkUrl) }.getOrNull() ?: return "apk url scheme is not https"
+    if (!uri.scheme.equals("https", ignoreCase = true)) return "apk url scheme is not https"
+    val apkHost = uri.host
+    if (apkHost != null && !apkHost.equals(expectedHost, ignoreCase = true)) {
+        return "apk url host mismatch"
+    }
+    return null
 }
 
 /**

@@ -116,6 +116,8 @@ class MediaApi(
             ),
             // 与 youtube 实时端点同一鉴权:全站搜索也是真实上游调用。
             headers = appTokenHeaders(),
+            // 带 X-App-Token:禁止明文 HTTP 降级(与 credentials 同口径),TLS 失败直接报错。
+            allowHttpFallback = false,
         )
 
     suspend fun categoryVideos(
@@ -131,6 +133,13 @@ class MediaApi(
         ),
         // YouTube 分类由服务端实时 ytsearch 提供,与 youtube/search 同一鉴权。
         headers = if (provider == "youtube") appTokenHeaders() else emptyMap(),
+        // youtube 分类带 Token,禁止明文降级;目录型 provider 无敏感头可保留降级。
+        allowHttpFallback = provider != "youtube",
+    )
+
+    /** 某视频所在合集的“已审核剧集”播放队列;不在合集时 collection 为 null。与新版同端点。 */
+    suspend fun videoCollection(provider: String, videoId: String): VideoCollectionResponse = get(
+        pathSegments = listOf("providers", provider, "videos", videoId, "collection"),
     )
 
     suspend fun appUpdate(currentVersionCode: Int): AppUpdateInfo? {

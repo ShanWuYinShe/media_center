@@ -22,11 +22,17 @@ interface MediaRepositoryApi {
     suspend fun refreshCredentials()
 
     /** 首页首屏快照(可丢弃缓存);默认实现不持久化,便于 fake/无 Context 场景。 */
-    fun loadHomeSnapshot(): HomeSnapshot? = null
+    fun loadHomeSnapshot(): HomeSnapshotStore.Loaded? = null
 
     fun saveHomeSnapshot(snapshot: HomeSnapshot) = Unit
 
     suspend fun categories(): List<ContentCategory>
+
+    /**
+     * 某视频所在合集的已审核剧集队列(用于自动连播);失败由调用方静默降级。
+     * 默认实现返回空响应,便于单测 fake 与无合集场景(与新版同契约,默认值更宽松)。
+     */
+    suspend fun collectionFor(videoId: String): VideoCollectionResponse = VideoCollectionResponse()
 
     suspend fun search(
         query: String,

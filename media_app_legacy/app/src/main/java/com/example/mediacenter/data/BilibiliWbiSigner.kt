@@ -35,12 +35,23 @@ fun signWbiParams(
     all["wts"] = (System.currentTimeMillis() / 1000L).toString()
     val keys = all.keys.sorted()
     val parts = keys.map { key ->
-        URLEncoder.encode(key, "UTF-8") + "=" + URLEncoder.encode(sanitizeWbiValue(all.getValue(key)), "UTF-8")
+        encodeWbiValue(key) + "=" + encodeWbiValue(sanitizeWbiValue(all.getValue(key)))
     }
     val wRid = md5Hex(parts.joinToString("&") + mixinKey)
     all["w_rid"] = wRid
     return all
 }
+
+/**
+ * WBI 编码:与参考实现(RFC 3986 的 quote,保留 ~)对齐——URLEncoder 会把
+ * 空格编成 `+`、`~` 编成 `%7E`,与 B 站复算签名的规范化形态不一致
+ * (含空格/~ 的参数值会签名失败)。!'()* 已在 sanitize 阶段过滤。
+ * 与新版 media_app 的 encodeWbiValue 同实现,便于双端同步。
+ */
+internal fun encodeWbiValue(value: String): String =
+    URLEncoder.encode(value, "UTF-8")
+        .replace("+", "%20")
+        .replace("%7E", "~", ignoreCase = true)
 
 private fun getMixinKey(orig: String): String {
     val builder = StringBuilder()
