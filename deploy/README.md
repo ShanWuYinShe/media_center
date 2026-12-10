@@ -44,6 +44,28 @@ media_server/Dockerfile 与 `.github/workflows/ci.yml` 的同名字段仍一致
 （compose 的 `:?` 守卫会在缺键时直接报错，绕过 Makefile 的裸 compose 调用
 必须 `--env-file versions.env`）。
 
+## 发版即上线
+
+发版（tag）不只在 GitHub 构建 APK，**服务端也必须切到同一版本**：App 已升级而后端仍跑旧代码时，
+接口/契约不一致会表现为功能异常而不是报错。完整收尾：
+
+```bash
+cd ~/media_center && git fetch --tags --prune origin && git pull --ff-only
+git describe --tags --exact-match      # 必须等于本次发版 tag
+cd deploy && make backup               # 部署前备份 catalog（唯一持久业务数据）
+make build
+make up media_server vod_extractor nginx bgutil_pot
+
+# 实证复核（两条都要过，不能只看 make 退出码）
+docker ps --format '{{.Names}}	{{.Image}}	{{.Status}}' | grep media_center   # 镜像 tag 均为新 tag
+curl -s https://media.chaoset.com/healthz          # version 字段等于新 tag
+curl -s -o /dev/null -w '%{http_code}\n' https://media.chaoset.com/health   # 404（公网不暴露明细）
+```
+
+`make up` 走 `--no-deps`：一次换一个服务，出问题可单独回滚（`IMAGE_TAG=<旧tag> make up <svc>`）。
+`bgutil_pot` 的版本键是 `BGUTIL_POT_VERSION` 而非 `IMAGE_TAG`，但 compose 结构（cap_drop/pids 等）变化时仍需重建。
+
+
 ## 备份与监控
 
 - **catalog 备份**（system of record，当前唯一持久业务数据）：`make backup`
