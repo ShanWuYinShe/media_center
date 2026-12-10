@@ -21,6 +21,7 @@ jobs:
   media-server:
     name: Media Server (Go)
     runs-on: ubuntu-24.04
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v7
 
@@ -46,6 +47,7 @@ jobs:
   vod-extractor:
     name: VOD Extractor (Python)
     runs-on: ubuntu-24.04
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v7
 
@@ -67,6 +69,7 @@ jobs:
   media-app:
     name: Media App (Android)
     runs-on: ubuntu-24.04
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7
 
@@ -151,3 +154,64 @@ jobs:
           name: r8-mapping-${{ github.run_id }}
           path: media_app/app/build/outputs/mapping/release/mapping.txt
           retention-days: 3
+  deploy-images:
+    name: Deploy Images (Docker)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: 版本钉一致性检查
+        run: bash scripts/check-version-pins.sh
+
+      - name: compose 渲染校验并构建三镜像（不推送）
+        run: |
+          set -euo pipefail
+          set -a
+          . deploy/versions.env
+          set +a
+          export IMAGE_TAG=ci-check
+          export MEDIA_IPV6=2001:db8::1
+          docker compose -f deploy/docker-compose.yml config -q
+          docker compose -f deploy/docker-compose.yml build nginx media_server vod_extractor
+
+      - name: Cloudflare 取段脚本自检（include 必然生成）
+        run: |
+          set -euo pipefail
+          docker run --rm --entrypoint sh media-nginx:ci-check -c 'sh -x /usr/local/bin/fetch-cloudflare-ips.sh; rc=$?; echo "fetch exit=$rc"; ls -l /etc/nginx/cloudflare-ips.conf; grep -c "^set_real_ip_from " /etc/nginx/cloudflare-ips.conf; exit $rc'
+
+      - name: nginx 配置校验（真实 entrypoint 经 envsubst 生成配置后跑 nginx -t）
+        run: |
+          set -euo pipefail
+          mkdir -p .ci-certs
+          openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj "/CN=localhost" \
+            -keyout .ci-certs/server_cert.key -out .ci-certs/server_cert.pem >/dev/null 2>&1
+          cp .ci-certs/server_cert.pem .ci-certs/cloudflare-origin-pull.pem
+          docker run -d --name media-nginx-ci \
+            -e MEDIA_DOMAIN=media.chaoset.com \
+            -v "${PWD}/.ci-certs:/etc/nginx/certs:ro" \
+            -v "${PWD}/.ci-certs/cloudflare-origin-pull.pem:/etc/nginx/cloudflare-origin-pull.pem:ro" \
+            media-nginx:ci-check
+          cleanup() { docker rm -f media-nginx-ci >/dev/null 2>&1 || true; }
+          trap cleanup EXIT
+          # entrypoint 先经 20 号脚本拉 CF IP 段、再经 30 号脚本 envsubst 模板：
+          # 等真实配置生成（域名已注入）后跑 nginx -t，最长等约 90 秒
+          # 两个钩子按文件名顺序先后执行（20-envsubst 先于 20-fetch），必须等
+          # 两者都落盘后再跑 nginx -t，否则会在取段脚本写完 include 之前抢跑。
+          ready=""
+          for _ in $(seq 1 45); do
+            if docker exec media-nginx-ci grep -q 'server_name media.chaoset.com' /etc/nginx/conf.d/default.conf 2>/dev/null &&
+               docker exec media-nginx-ci grep -q '^set_real_ip_from ' /etc/nginx/cloudflare-ips.conf 2>/dev/null; then
+              ready="yes"
+              break
+            fi
+            sleep 2
+          done
+          if [ -z "${ready}" ]; then
+            docker logs media-nginx-ci || true
+            docker inspect --format 'status={{.State.Status}} exit={{.State.ExitCode}}' media-nginx-ci || true
+            echo "::error::等待 nginx entrypoint 生成配置超时" >&2
+            exit 1
+          fi
+          docker exec media-nginx-ci nginx -t
+          docker exec media-nginx-ci grep -q '^set_real_ip_from ' /etc/nginx/cloudflare-ips.conf

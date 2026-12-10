@@ -39,12 +39,15 @@ CURL=(curl -sS --max-time 15 --noproxy 'localhost,127.0.0.1,::1')
 
 # check <名称> <url> <python 断言表达式，变量 data 为解析后的 JSON>
 check() {
-  local name="$1" url="$2" assertion="$3" http_code body curl_err
-  http_code="$("${CURL[@]}" -o /tmp/smoke-body.$$ -w '%{http_code}' "$url" 2>/tmp/smoke-err.$$)"
+  local name="$1" url="$2" assertion="$3" http_code body curl_err body_file err_file assert_file
+  body_file="$(mktemp)"
+  err_file="$(mktemp)"
+  assert_file="$(mktemp)"
+  http_code="$("${CURL[@]}" -o "${body_file}" -w '%{http_code}' "$url" 2>"${err_file}")"
   curl_rc=$?
-  curl_err="$(cat /tmp/smoke-err.$$)"
-  body="$(cat /tmp/smoke-body.$$ 2>/dev/null)"
-  rm -f /tmp/smoke-body.$$ /tmp/smoke-err.$$
+  curl_err="$(cat "${err_file}")"
+  body="$(cat "${body_file}" 2>/dev/null)"
+  rm -f "${body_file}" "${err_file}"
 
   if [[ ${curl_rc} -ne 0 ]]; then
     echo "FAIL ${name}（curl 失败: ${curl_err:-网络错误}）"
@@ -65,13 +68,13 @@ except json.JSONDecodeError as e:
     sys.exit(f'响应不是合法 JSON: {e}')
 if not (${assertion}):
     sys.exit('JSON 断言未通过')
-" 2>/tmp/smoke-assert.$$; then
-    echo "FAIL ${name}（$(cat /tmp/smoke-assert.$$)）"
-    rm -f /tmp/smoke-assert.$$
+" 2>"${assert_file}"; then
+    echo "FAIL ${name}（$(cat "${assert_file}")）"
+    rm -f "${assert_file}"
     FAILURES=$((FAILURES + 1))
     return 1
   fi
-  rm -f /tmp/smoke-assert.$$
+  rm -f "${assert_file}"
   echo "PASS ${name}"
 }
 

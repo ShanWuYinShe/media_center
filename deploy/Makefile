@@ -12,7 +12,7 @@ export IMAGE_TAG ?= $(GIT_VERSION)
 SERVICES := nginx media_server vod_extractor bgutil_pot
 
 .DEFAULT_GOAL := help
-.PHONY: help $(SERVICES) build up restart logs ps backup
+.PHONY: help $(SERVICES) build up restart logs ps backup cookies-refresh
 
 KNOWN_TARGETS := help build up restart logs ps backup cookies-refresh
 
@@ -49,6 +49,9 @@ cookies-refresh: ## 刷新 YouTube cookies 会话（用现有 cookies 完成一�
 backup: ## 备份 catalog 到宿主 backups/（经 /internal/catalog/export 导出 JSON，可用 import 回放）
 	@mkdir -p backups && \
 	STAMP=$$(date +%Y%m%d-%H%M%S) && \
-	$(COMPOSE) exec -T media_server sh -c 'wget -qO- --header "X-Internal-Token: $$MEDIA_SERVER_INTERNAL_TOKEN" http://127.0.0.1:8787/internal/catalog/export' > "backups/catalog-$$STAMP.json" \
-	|| { rm -f "backups/catalog-$$STAMP.json"; echo "backup 失败:确认容器在运行且 .env 已配置 MEDIA_SERVER_INTERNAL_TOKEN" >&2; exit 1; } \
+	TMP="backups/.catalog-$$STAMP.tmp" && \
+	$(COMPOSE) exec -T media_server sh -c 'wget -qO- --header "X-Internal-Token: $$MEDIA_SERVER_INTERNAL_TOKEN" http://127.0.0.1:8787/internal/catalog/export' > "$$TMP" \
+	|| { rm -f "backups/.catalog-$$STAMP.tmp"; echo "backup 失败:确认容器在运行且 .env 已配置 MEDIA_SERVER_INTERNAL_TOKEN" >&2; exit 1; } \
+	&& install -m 600 "$$TMP" "backups/catalog-$$STAMP.json" \
+	&& rm -f "$$TMP" \
 	&& echo "backup OK: backups/catalog-$$STAMP.json"

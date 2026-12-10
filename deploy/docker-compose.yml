@@ -121,6 +121,8 @@ services:
       - MEDIA_SERVER_PUBLIC_URL=${MEDIA_SERVER_PUBLIC_URL:-https://media.chaoset.com/api/v1}
       - MEDIA_SERVER_APP_API_TOKEN=${MEDIA_SERVER_APP_API_TOKEN:-}
       - MEDIA_SERVER_VOD_EXTRACTOR_URL=${MEDIA_SERVER_VOD_EXTRACTOR_URL:-http://vod_extractor:8790}
+      # 与 vod_extractor 的 VOD_EXTRACTOR_TOKEN 同值互调令牌(留空不启用)
+      - MEDIA_SERVER_VOD_EXTRACTOR_TOKEN=${MEDIA_SERVER_VOD_EXTRACTOR_TOKEN:-}
     volumes:
       - /usr/share/zoneinfo:/usr/share/zoneinfo:ro
       # 分类/凭证/app-update manifest/APK：随部署管理的配置目录（只读）
@@ -145,8 +147,11 @@ services:
         limits:
           memory: 256M
           cpus: "0.25"
+          pids: 64
     security_opt:
       - "no-new-privileges:true"
+    cap_drop:
+      - ALL
     logging:
       driver: "json-file"
       options:
@@ -210,6 +215,8 @@ services:
       # youtubepot-bgutilhttp:base_url(插件默认找 127.0.0.1)。
       - VOD_EXTRACTOR_EXTRACTOR_ARGS=${VOD_EXTRACTOR_EXTRACTOR_ARGS:-youtubepot-bgutilhttp:base_url=http://bgutil_pot:4416;youtube:player_client=web}
       - VOD_EXTRACTOR_COOKIES_FILE=${VOD_EXTRACTOR_COOKIES_FILE:-}
+      # 与 media_server 的 MEDIA_SERVER_VOD_EXTRACTOR_TOKEN 同值互调令牌(留空不启用)
+      - VOD_EXTRACTOR_TOKEN=${VOD_EXTRACTOR_TOKEN:-}
       # /extract 目标 host 白名单(留空用 server.py 内置 youtube 域默认)
       - VOD_EXTRACTOR_ALLOWED_EXTRACT_HOSTS=${VOD_EXTRACTOR_ALLOWED_EXTRACT_HOSTS:-}
       # 并发连接数上限(每连接一线程的防线,默认 32)。兜底值必须非空:

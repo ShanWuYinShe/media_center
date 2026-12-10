@@ -4,6 +4,7 @@ FROM nginx:${NGINX_VERSION}-alpine
 
 ARG APK_MIRROR=mirrors.aliyun.com
 RUN sed -i "s#dl-cdn.alpinelinux.org#${APK_MIRROR}#g" /etc/apk/repositories \
+    && grep -q "${APK_MIRROR}" /etc/apk/repositories \
     && apk add --no-cache curl tzdata
 
 # 启动前拉取 Cloudflare IP 段生成 real_ip include（官方镜像的

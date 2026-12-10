@@ -45,6 +45,16 @@ jobs:
           fetch-depth: 0
           fetch-tags: true
 
+      - name: Validate ENABLE_AUTO_DEPLOY variable
+        env:
+          ENABLE_AUTO_DEPLOY_VALUE: ${{ vars.ENABLE_AUTO_DEPLOY }}
+        run: |
+          set -euo pipefail
+          case "${ENABLE_AUTO_DEPLOY_VALUE}" in
+            ''|true|false) ;;
+            *) echo "::error::仓库变量 ENABLE_AUTO_DEPLOY 必须为 true、false 或留空，当前为 '${ENABLE_AUTO_DEPLOY_VALUE}'（写错会导致绿灯但静默不部署）"; exit 1 ;;
+          esac
+
       - name: Set up JDK 17
         uses: actions/setup-java@v6.0.1
         with:
@@ -134,6 +144,7 @@ jobs:
           STORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_STORE_PASSWORD }}
           KEY_ALIAS: ${{ secrets.ANDROID_KEYSTORE_KEY_ALIAS }}
           KEY_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_KEY_PASSWORD }}
+          ANDROID_EXPECTED_CERT_SHA256: ${{ vars.ANDROID_EXPECTED_CERT_SHA256 }}
         run: |
           set -euo pipefail
           missing=()
@@ -142,6 +153,7 @@ jobs:
           [ -n "${STORE_PASSWORD:-}" ] || missing+=("ANDROID_KEYSTORE_STORE_PASSWORD")
           [ -n "${KEY_ALIAS:-}" ] || missing+=("ANDROID_KEYSTORE_KEY_ALIAS")
           [ -n "${KEY_PASSWORD:-}" ] || missing+=("ANDROID_KEYSTORE_KEY_PASSWORD")
+          [ -n "${ANDROID_EXPECTED_CERT_SHA256:-}" ] || missing+=("ANDROID_EXPECTED_CERT_SHA256(仓库变量，tag 发版必填，见 scripts/setup-gh-release-secrets.sh 打印的证书指纹)")
           if [ "${#missing[@]}" -gt 0 ]; then
             echo "::error::正式发版缺少 GitHub Actions secret：${missing[*]}"
             echo "::error::配置方法见仓库根 AGENTS.md「APK 发版（GitHub Actions）」；可执行 scripts/setup-gh-release-secrets.sh 一次性写入"
@@ -217,6 +229,8 @@ jobs:
                       if version_code != major * 100000 + minor * 1000 + patch:
                           problems.append(f"{variant}: versionCode={version_code} 与 versionName 派生值不一致")
               rows.append((variant, version_name, str(version_code), apk_name, str(actual_size), actual_sha))
+              if expected_cert and not apksigner:
+                  problems.append(f"{variant}: 已配置 ANDROID_EXPECTED_CERT_SHA256 但找不到 apksigner，签名证书无法校验（fail-closed）")
               if apksigner and expected_cert:
                   result = subprocess.run([apksigner, "verify", "--print-certs", str(apk)], capture_output=True, text=True)
                   if result.returncode != 0:
@@ -402,22 +416,22 @@ jobs:
           DEPLOY_REMOTE_DIR: ${{ vars.DEPLOY_REMOTE_DIR }}
         run: |
           set -euo pipefail
-          for name in DEPLOY_HOST DEPLOY_USER DEPLOY_SSH_KEY; do
+          for name in DEPLOY_HOST DEPLOY_USER DEPLOY_SSH_KEY DEPLOY_KNOWN_HOSTS; do
             if [ -z "${!name:-}" ]; then
               echo "::error::ENABLE_AUTO_DEPLOY=true 但缺少 secret ${name}"
               exit 1
             fi
           done
           REMOTE_DIR="${DEPLOY_REMOTE_DIR:-media_center/deploy/data/generated}"
+          case "${REMOTE_DIR}" in
+            /*|..|../*|*/../*|*/..)
+              echo "::error::DEPLOY_REMOTE_DIR 不得为绝对路径或含 ..（当前: ${REMOTE_DIR}）"; exit 1 ;;
+          esac
           install -d -m 700 ~/.ssh
           printf '%s\n' "${DEPLOY_SSH_KEY}" > ~/.ssh/deploy_key
           chmod 600 ~/.ssh/deploy_key
-          if [ -n "${DEPLOY_KNOWN_HOSTS:-}" ]; then
-            printf '%s\n' "${DEPLOY_KNOWN_HOSTS}" > ~/.ssh/known_hosts
-          else
-            echo "::warning::未配置 DEPLOY_KNOWN_HOSTS，回退 ssh-keyscan（存在 MITM 风险，建议配置）"
-            ssh-keyscan -H "${DEPLOY_HOST}" > ~/.ssh/known_hosts 2>/dev/null
-          fi
+          # DEPLOY_KNOWN_HOSTS 已在上面必检：不再回退 ssh-keyscan（防 MITM）
+          printf '%s\n' "${DEPLOY_KNOWN_HOSTS}" > ~/.ssh/known_hosts
           chmod 600 ~/.ssh/known_hosts
           SSH_OPTS=(-i ~/.ssh/deploy_key -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes)
           # 远端目录经 argv 传入，避免把变量拼进 ssh 命令串（引号/空格更安全）。
@@ -425,18 +439,22 @@ jobs:
           set -euo pipefail
           mkdir -p "$1"
           REMOTE
-          scp "${SSH_OPTS[@]}" dist/*.apk dist/app-update.json dist/app-update-legacy.json \
-            "${DEPLOY_USER}@${DEPLOY_HOST}:${REMOTE_DIR}/"
-          # media_server 每次请求现读 manifest，文件就位即生效，无需重启；只保留最近 5 个版本化 APK。
-          # 两个变体命名都要清:media-center-app-v*.apk(normal 服务器名)与
-          # media-center-app-legacy-v*.apk(legacy 服务器名,#51 引入变体前缀后 legacy
-          # 不再匹配 media-center-app-v* —— 漏清会导致旧 legacy APK 无限积累)。
+          scp "${SSH_OPTS[@]}" dist/*.apk "${DEPLOY_USER}@${DEPLOY_HOST}:${REMOTE_DIR}/"
+          # manifest 先传临时名再远端 mv 原子替换，避免并发请求读到半截 JSON
+          scp "${SSH_OPTS[@]}" dist/app-update.json "${DEPLOY_USER}@${DEPLOY_HOST}:${REMOTE_DIR}/.app-update.json.tmp"
+          scp "${SSH_OPTS[@]}" dist/app-update-legacy.json "${DEPLOY_USER}@${DEPLOY_HOST}:${REMOTE_DIR}/.app-update-legacy.json.tmp"
+          # media_server 每次请求现读 manifest，文件就位即生效，无需重启。
+          # 两变体服务器端同池命名（media-center-app-v*.apk，见 scripts/release-apk.sh 组装的
+          # apkFilename），合并保留最近 10 个版本化 APK（约 5 个版本 × 2 变体）；
+          # legacy 旧前缀 pattern 一并清，防止存量旧命名文件无限积累。
           ssh "${SSH_OPTS[@]}" "${DEPLOY_USER}@${DEPLOY_HOST}" bash -s -- "${REMOTE_DIR}" <<'REMOTE'
           set -euo pipefail
           cd "$1"
+          mv -f .app-update.json.tmp app-update.json
+          mv -f .app-update-legacy.json.tmp app-update-legacy.json
           for pattern in 'media-center-app-v*.apk' 'media-center-app-legacy-v*.apk'; do
             find . -maxdepth 1 -name "$pattern" -printf '%T@ %p\n' \
-              | sort -rn | tail -n +6 | cut -d' ' -f 2- | xargs -r -d '\n' rm -f --
+              | sort -rn | tail -n +11 | cut -d' ' -f 2- | xargs -r -d '\n' rm -f --
           done
           REMOTE
           {

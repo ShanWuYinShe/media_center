@@ -68,6 +68,16 @@ deploy/cert/
 # make backup 的宿主侧备份产物
 deploy/backups/
 
+# ----- 密钥类文件(任意位置,防止误放进工作树后被 git add -A 提交) -----
+**/*.key
+**/*.pem
+**/*.p12
+**/*.keystore
+**/*.jks
+**/id_rsa*
+deploy/.env.*
+!deploy/.env.example
+
 # ----- 本地构建/工具缓存 -----
 # Go/Python 的缓存目录(Agent 沙盒下 GOMODCACHE/GOCACHE/UV_CACHE_DIR 等常被
 # 重定向到 workspace 子目录)与测试/覆盖率产物;体积可达数百 MB,不入库。
