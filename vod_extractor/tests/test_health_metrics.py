@@ -28,6 +28,16 @@ class FailureWindowTest(unittest.TestCase):
         self.assertEqual(1, snapshot["total"])
         self.assertEqual(300, snapshot["window_seconds"])
 
+    def test_record_failure_prunes_without_snapshot(self):
+        # L3:写路径顺带剪枝,不依赖读 /health 才剪(禁用健康检查时 deque 不无限增长)
+        now = time.monotonic()
+        with server.FAILURE_LOCK:
+            server.FAILURE_EVENTS.append((now - 600, "bot_check"))
+        server.record_failure("timeout")
+        with server.FAILURE_LOCK:
+            reasons = [reason for _, reason in server.FAILURE_EVENTS]
+        self.assertEqual(reasons, ["timeout"])
+
     def test_groups_recent_by_reason(self):
         now = time.monotonic()
         with server.FAILURE_LOCK:
@@ -68,14 +78,34 @@ class ActiveSlotTest(unittest.TestCase):
 
 
 class SuccessSnapshotTest(unittest.TestCase):
-    def test_record_success_updates_total_and_last_at(self):
+    def setUp(self):
         with server.SUCCESS_LOCK:
-            server.SUCCESS_STATS["total"] = 0
-            server.SUCCESS_STATS["last_at"] = None
+            server.SUCCESS_STATS.update({
+                "total": 0,
+                "last_at": None,
+                "search_total": 0,
+                "search_last_at": None,
+                "extract_total": 0,
+                "extract_last_at": None,
+            })
+
+    def test_record_success_updates_total_and_last_at(self):
         server.record_success()
         snapshot = server.success_snapshot()
         self.assertEqual(1, snapshot["total"])
         self.assertIsNotNone(snapshot["last_at"])
+
+    def test_record_success_per_kind_split(self):
+        # L6:search/extract 分计,互不掩盖
+        server.record_success("search")
+        server.record_success("search")
+        server.record_success("extract")
+        snapshot = server.success_snapshot()
+        self.assertEqual(3, snapshot["total"])
+        self.assertEqual(2, snapshot["search_total"])
+        self.assertEqual(1, snapshot["extract_total"])
+        self.assertIsNotNone(snapshot["search_last_at"])
+        self.assertIsNotNone(snapshot["extract_last_at"])
 
 
 if __name__ == "__main__":

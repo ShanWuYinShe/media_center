@@ -45,6 +45,8 @@ class DoPostRoutingTest(unittest.TestCase):
             handler.do_POST()
         self.assertEqual(sent, [(404, {"error": "not found"})])
         read_body.assert_not_called()
+        # body 未读：必须关连接，否则剩余字节污染 keep-alive 的下一请求
+        self.assertTrue(handler.close_connection)
 
     def test_health_post_not_routed(self):
         # /health 只在 do_GET 提供,POST 应 404。
@@ -107,6 +109,19 @@ class DoPostExtractValidationTest(unittest.TestCase):
         extract.assert_called_once_with("https://www.youtube.com/watch?v=x")
 
 
+    def test_extract_with_query_string_is_routed(self):
+        # 路由按 path 段判定:/extract?v=1 仍是 extract 端点,不是未知路径
+        handler, sent = make_handler("/extract?v=1")
+        handler.command = "POST"
+        with mock.patch.object(server.Handler, "read_json_body", return_value={"url": "https://www.youtube.com/watch?v=x"}), \
+             mock.patch.object(server, "is_safe_target", return_value=True), \
+             mock.patch.object(server, "is_allowed_extract_host", return_value=True), \
+             mock.patch.object(server, "extract_vod", return_value={"title": "t"}) as extract:
+            handler.do_POST()
+        self.assertEqual(sent, [(200, {"title": "t"})])
+        extract.assert_called_once()
+
+
 class DoPostSearchTest(unittest.TestCase):
     def test_search_calls_search_youtube(self):
         handler, sent = make_handler("/search")
@@ -126,6 +141,47 @@ class DoPostSearchTest(unittest.TestCase):
         search.assert_not_called()
 
 
+class DoPostTokenTest(unittest.TestCase):
+    """可选 token 鉴权(VOD_EXTRACTOR_TOKEN):非空时 /search 与 /extract 要求匹配头,
+    为空保持无鉴权;/health 另测不鉴权。"""
+
+    def _post_search(self, headers, token="secret"):
+        handler, sent = make_handler("/search")
+        handler.headers = headers
+        with mock.patch.object(server, "EXTRACTOR_TOKEN", token), \
+             mock.patch.object(server.Handler, "read_json_body", return_value={"query": "q"}) as read_body, \
+             mock.patch.object(server, "search_youtube", return_value={"entries": []}) as search:
+            handler.do_POST()
+        return handler, sent, read_body, search
+
+    def test_missing_token_returns_401_and_closes(self):
+        handler, sent, read_body, search = self._post_search({"content-length": "2"})
+        self.assertEqual(sent, [(401, {"error": "unauthorized"})])
+        self.assertTrue(handler.close_connection)  # body 未读,防 keep-alive 错位
+        read_body.assert_not_called()
+        search.assert_not_called()
+
+    def test_wrong_token_returns_401(self):
+        _, sent, _, search = self._post_search({"X-Vod-Extractor-Token": "wrong"})
+        self.assertEqual(sent[0][0], 401)
+        search.assert_not_called()
+
+    def test_non_ascii_token_header_returns_401_not_crash(self):
+        # headers 可含任意字节解码的非 ASCII 字符:比较须走 bytes 路径不抛错
+        _, sent, _, _ = self._post_search({"X-Vod-Extractor-Token": "密码"})
+        self.assertEqual(sent[0][0], 401)
+
+    def test_correct_token_allowed(self):
+        _, sent, _, search = self._post_search({"X-Vod-Extractor-Token": "secret"})
+        self.assertEqual(sent, [(200, {"entries": []})])
+        search.assert_called_once()
+
+    def test_token_unconfigured_allows_without_header(self):
+        _, sent, _, search = self._post_search({}, token="")
+        self.assertEqual(sent[0][0], 200)
+        search.assert_called_once()
+
+
 class DoPostErrorMappingTest(unittest.TestCase):
     """错误类型 → 状态码映射表。这层语义被 media_server 依赖:
     504 仅表示上游 yt-dlp 超时,408 仅表示客户端 body 慢发,502 带 reason。"""
@@ -140,7 +196,8 @@ class DoPostErrorMappingTest(unittest.TestCase):
 
     def test_upstream_timeout_returns_504(self):
         _, sent = self._post_search_raising(TimeoutError("timed out"))
-        self.assertEqual(sent, [(504, {"error": "extractor timed out"})])
+        # reason=timeout 必带：调用方据此按基础设施故障处理，缺失会被误分类为视频受限
+        self.assertEqual(sent, [(504, {"error": "extractor timed out", "reason": "timeout"})])
 
     def test_body_timeout_returns_408_and_closes_connection(self):
         handler, sent = self._post_search_raising(
@@ -162,11 +219,19 @@ class DoPostErrorMappingTest(unittest.TestCase):
         )
 
     def test_config_error_returns_503_not_400(self):
-        # 服务端自身配置问题(cookies 缺失)必须是 503,不能误报成客户端 400
+        # 服务端自身配置问题(cookies 缺失)必须是 503,不能误报成客户端 400;
+        # 且必须带默认 reason=config 供调用方按基础设施故障分类
         _, sent = self._post_search_raising(
             server.ExtractorConfigError("configured cookies file is missing or not readable")
         )
-        self.assertEqual(sent[0][0], 503)
+        self.assertEqual(sent, [(503, {"error": "configured cookies file is missing or not readable", "reason": "config"})])
+
+    def test_extractor_unavailable_returns_503_with_reason(self):
+        # yt-dlp 二进制不可用:Popen OSError 转 ExtractorConfigError 带专用 reason
+        _, sent = self._post_search_raising(
+            server.ExtractorConfigError("extractor unavailable", reason="extractor_unavailable")
+        )
+        self.assertEqual(sent, [(503, {"error": "extractor unavailable", "reason": "extractor_unavailable"})])
 
     def test_extractor_failed_returns_502_with_reason(self):
         _, sent = self._post_search_raising(
@@ -176,11 +241,18 @@ class DoPostErrorMappingTest(unittest.TestCase):
         self.assertEqual(status, 502)
         self.assertEqual(payload["reason"], "bot_check")
 
-    def test_plain_runtime_error_returns_502_without_reason(self):
-        _, sent = self._post_search_raising(RuntimeError("extractor returned invalid JSON"))
-        status, payload = sent[0]
-        self.assertEqual(status, 502)
-        self.assertNotIn("reason", payload)
+    def test_invalid_json_returns_502_with_reason(self):
+        # invalid_json 不再以裸 RuntimeError 抛出丢失分类(会被调用方误判为内容类)
+        _, sent = self._post_search_raising(
+            server.ExtractorFailedError("invalid_json", "extractor returned invalid JSON")
+        )
+        self.assertEqual(sent, [(502, {"error": "extractor failed", "reason": "invalid_json"})])
+
+    def test_output_too_large_returns_502_with_reason(self):
+        _, sent = self._post_search_raising(
+            server.ExtractorFailedError("output_too_large", "extractor output is too large")
+        )
+        self.assertEqual(sent, [(502, {"error": "extractor failed", "reason": "output_too_large"})])
 
     def test_unexpected_exception_returns_500(self):
         _, sent = self._post_search_raising(KeyError("boom"))
@@ -210,6 +282,11 @@ class DoGetTest(unittest.TestCase):
         self.assertIn("cookies", payload)
         self.assertIn("failures", payload)
         self.assertIn("version", payload)
+        # 成功分计与总计并存:search/extract 各有独立计数
+        self.assertIn("search_successes", payload)
+        self.assertIn("extract_successes", payload)
+        self.assertIn("total", payload["search_successes"])
+        self.assertIn("total", payload["extract_successes"])
         # 并发/超时配置对外可见:排查"第三台电视 503"时先确认是槽位排队超时,
         # 而不是视频/账号问题。
         concurrency = payload["concurrency"]
@@ -222,6 +299,43 @@ class DoGetTest(unittest.TestCase):
     def test_unknown_path_returns_404(self):
         sent = self._get("/extract")
         self.assertEqual(sent, [(404, {"error": "not found"})])
+
+    def test_health_with_query_string_returns_ok(self):
+        # 路由按 urlparse(path).path 判定,探针带查询参数不应 404
+        sent = self._get("/health?probe=1")
+        self.assertEqual(sent[0][0], 200)
+        self.assertTrue(sent[0][1]["ok"])
+
+
+class FrameworkErrorTest(unittest.TestCase):
+    """框架层 send_error 统一 JSON 且不回显攻击者可控片段;版本指纹收敛。"""
+
+    def _handler(self):
+        handler = server.Handler.__new__(server.Handler)
+        handler.path = "/x"
+        handler.command = "PUT"
+        handler.client_address = ("127.0.0.1", 1)
+        handler.close_connection = False
+        handler.started_at = 0.0
+        sent = []
+        handler.send_json = lambda status, payload: sent.append((status, payload))
+        return handler, sent
+
+    def test_send_error_501_is_json(self):
+        handler, sent = self._handler()
+        handler.send_error(501, "Unsupported method ('PUT')")
+        self.assertEqual(sent, [(501, {"error": "not implemented"})])
+
+    def test_send_error_400_does_not_echo_fragment(self):
+        handler, sent = self._handler()
+        handler.send_error(400, "Bad request syntax ('{evil-fragment}')")
+        self.assertEqual(sent, [(400, {"error": "bad request"})])
+        self.assertNotIn("evil-fragment", str(sent))
+
+    def test_version_string_hides_python_version(self):
+        handler, _ = self._handler()
+        self.assertEqual(handler.version_string(), "vod-extractor/1.0")
+        self.assertNotIn("Python", handler.version_string())
 
 
 class LogJsonTest(unittest.TestCase):

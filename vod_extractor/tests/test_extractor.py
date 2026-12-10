@@ -92,9 +92,11 @@ class RunExtractorTest(unittest.TestCase):
             self._run(_FakeProcess(0), error=TimeoutError("extractor timed out"))
         self.assertEqual(server.FAILURE_STATS["counts"].get("timeout"), 1)
 
-    def test_output_too_large_records_and_reraises_runtime_error(self):
-        with self.assertRaises(RuntimeError):
+    def test_output_too_large_records_and_reraises_typed(self):
+        # 转成带 reason 的 ExtractorFailedError(仍是 RuntimeError 子类,handler 走 502+reason)
+        with self.assertRaises(server.ExtractorFailedError) as ctx:
             self._run(_FakeProcess(0), error=RuntimeError("extractor output is too large"))
+        self.assertEqual(ctx.exception.reason, "output_too_large")
         self.assertEqual(server.FAILURE_STATS["counts"].get("output_too_large"), 1)
 
     def test_nonzero_exit_records_classified_reason(self):
@@ -117,11 +119,37 @@ class RunExtractorTest(unittest.TestCase):
             self._run(_FakeProcess(1), output=(b"", b""))
         self.assertEqual(ctx.exception.reason, "unknown")
 
-    def test_invalid_json_records_and_raises_runtime_error(self):
-        with self.assertRaises(RuntimeError) as ctx:
+    def test_invalid_json_records_and_raises_typed(self):
+        # 不再抛裸 RuntimeError("extractor failed" 是类型固有文案,detail 另存)
+        with self.assertRaises(server.ExtractorFailedError) as ctx:
             self._run(_FakeProcess(0), output=(b"not json at all", b""))
-        self.assertIn("invalid JSON", str(ctx.exception))
+        self.assertEqual(ctx.exception.reason, "invalid_json")
+        self.assertIn("invalid JSON", ctx.exception.detail)
         self.assertEqual(server.FAILURE_STATS["counts"].get("invalid_json"), 1)
+
+    def test_long_stderr_bot_check_beyond_2000_classified(self):
+        # M2 回归:分类看完整 stderr,bot 文案在 2000 字符之后也应命中 bot_check
+        process = _FakeProcess(1)
+        long_stderr = b"x" * 3000 + b"ERROR: Sign in to confirm you're not a bot."
+        with self.assertRaises(server.ExtractorFailedError) as ctx:
+            self._run(process, output=(b"", long_stderr))
+        self.assertEqual(ctx.exception.reason, "bot_check")
+        self.assertEqual(server.FAILURE_STATS["counts"].get("bot_check"), 1)
+
+    def test_popen_oserror_maps_to_config_and_records(self):
+        # 二进制缺失:Popen OSError -> ExtractorConfigError(reason=extractor_unavailable) 且计数
+        with mock.patch.object(server.subprocess, "Popen", side_effect=OSError("no such file")):
+            with self.assertRaises(server.ExtractorConfigError) as ctx:
+                server.run_extractor("https://www.youtube.com/watch?v=x")
+        self.assertEqual(ctx.exception.reason, "extractor_unavailable")
+        self.assertEqual(server.FAILURE_STATS["counts"].get("extractor_unavailable"), 1)
+
+    def test_writable_cookies_copy_oserror_maps_to_config(self):
+        # L5:源文件在检查后被删,open 失败转配置错误(503)而非未捕获 500
+        with mock.patch.object(server, "extractor_cookies_file", return_value="/nonexistent/cookies.txt"):
+            with self.assertRaises(server.ExtractorConfigError) as ctx:
+                server.writable_cookies_copy()
+        self.assertEqual(ctx.exception.reason, "config")
 
     def test_flat_playlist_flag_for_search(self):
         # 搜索走 --flat-playlist(只抓列表页),单视频走 --no-playlist

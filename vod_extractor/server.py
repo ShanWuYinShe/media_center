@@ -1,4 +1,5 @@
 import collections
+import hmac
 import ipaddress
 import json
 import os
@@ -16,34 +17,59 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse
 
 
+# 整数环境变量统一解析:未设/空串回落默认值(compose 用 ${VAR:-} 注入时键存在但
+# 值为空,裸 int("") 会在模块顶层炸掉进程);非数字坏值告警后回落默认值而非 crash
+# loop;低于 minimum 时钳制到 minimum 并告警。全部 import 期 int 变量走这里。
+def _int_env(name, default, minimum=None):
+    raw = os.environ.get(name)
+    if raw is None or raw == "":
+        return default
+    try:
+        value = int(raw)
+    except (TypeError, ValueError):
+        print(
+            f"warning: env {name}={raw!r} invalid, fallback to {default}",
+            file=sys.stderr,
+            flush=True,
+        )
+        return default
+    if minimum is not None and value < minimum:
+        print(
+            f"warning: env {name}={raw!r} below minimum {minimum}, clamped to {minimum}",
+            file=sys.stderr,
+            flush=True,
+        )
+        return minimum
+    return value
+
+
 HOST = os.environ.get("HOST", "0.0.0.0")
-PORT = int(os.environ.get("PORT", "8790"))
+PORT = _int_env("PORT", 8790, minimum=1)
 EXTRACTOR_BIN = os.environ.get("VOD_EXTRACTOR_BIN", "yt-dlp")
-# 超时/上限类环境变量统一用 "or 默认值" 兜底:compose 用 ${VAR:-} 注入时键存在但
-# 值为空,os.environ.get 的默认值对空串不生效,int("") 会在模块顶层炸掉进程
-# (import 即死 → crash loop)。默认值与 Dockerfile ENV 保持同值。
-TIMEOUT_SECONDS = max(1, int(os.environ.get("VOD_EXTRACTOR_TIMEOUT_MS") or "60000") // 1000)
+# 超时派生秒数至少 1:毫秒值经 //1000 截断后为 0(如配 500ms)会让 budget 立即到期,
+# max(1, ...) 保证至少给子进程 1 秒。默认值与 Dockerfile ENV 保持同值。
+TIMEOUT_SECONDS = max(1, _int_env("VOD_EXTRACTOR_TIMEOUT_MS", 60000, minimum=0) // 1000)
 # yt-dlp stdout 保留上限:正常格式列表 JSON 只有几十 KB(格式很多的长视频也就
 # 1~2MB)。20MB 旧值在 768M 的 extractor 容器里问题不大,但 media_server 只有
 # 64M,需要把单请求最坏分配压下来;两边同步收紧到 8MB,保持"extractor 超限先
 # 失败"的契约(否则 server 侧会读到被截断的响应)。
-MAX_OUTPUT_BYTES = int(os.environ.get("VOD_EXTRACTOR_MAX_OUTPUT_BYTES") or str(8 * 1024 * 1024))
+MAX_OUTPUT_BYTES = _int_env("VOD_EXTRACTOR_MAX_OUTPUT_BYTES", 8 * 1024 * 1024, minimum=1)
 MAX_REQUEST_BYTES = 16 * 1024
 MAX_ERROR_BYTES = 64 * 1024
-MAX_CONCURRENT = max(1, int(os.environ.get("VOD_EXTRACTOR_MAX_CONCURRENT") or "2"))
+MAX_CONCURRENT = _int_env("VOD_EXTRACTOR_MAX_CONCURRENT", 2, minimum=1)
 # 并发槽排队:满槽时不再立刻 503,先排队最多 N 毫秒(默认 3s)吸收多端
 # 同时请求的短突发;等不到才返回 busy(503, reason=busy)。media_server 对
 # busy 再做一次短退避重试。
 # 取值上限受调用方预算约束:resolve 端到端 70s,而单次解析最长 60s,
 # 若排队过久会与调用方超时相撞(客户端已放弃、槽位仍被占)。3s 下最坏
 # 路径为 3s + 3s 退避 + 60s = 66s < 70s。
-QUEUE_TIMEOUT_MS = max(0, int(os.environ.get("VOD_EXTRACTOR_QUEUE_TIMEOUT_MS") or "3000"))
+QUEUE_TIMEOUT_MS = _int_env("VOD_EXTRACTOR_QUEUE_TIMEOUT_MS", 3000, minimum=0)
 QUEUE_TIMEOUT_SECONDS = QUEUE_TIMEOUT_MS / 1000.0
 # 搜索独立超时:搜索只抓 flat 列表页(不走 Deno 签名/PO Token),典型数秒;
 # 旧实现与解析共用 60s 超时,慢搜索会长时间占住并发槽,让 media_server
 # (搜索超时 35s)先放弃、进程却还在跑。默认 20s 保证先于调用方结束。
 SEARCH_TIMEOUT_SECONDS = max(
-    1, int(os.environ.get("VOD_EXTRACTOR_SEARCH_TIMEOUT_MS") or "20000") // 1000
+    1, _int_env("VOD_EXTRACTOR_SEARCH_TIMEOUT_MS", 20000, minimum=0) // 1000
 )
 DEFAULT_COOKIES_FILE = "/config/youtube-cookies.txt"
 # extractor_command 的哨兵:区分“调用方显式传 None(本次不用 cookies)”与
@@ -53,13 +79,16 @@ COOKIES_FILE_ENV = os.environ.get("VOD_EXTRACTOR_COOKIES_FILE", "").strip()
 COOKIES_FILE = COOKIES_FILE_ENV or DEFAULT_COOKIES_FILE
 COOKIES_FILE_EXPLICIT = bool(COOKIES_FILE_ENV)
 EXTRACTOR_ARGS = os.environ.get("VOD_EXTRACTOR_EXTRACTOR_ARGS", "").strip()
+# 可选鉴权:非空时 /search 与 /extract 要求请求头 X-Vod-Extractor-Token 与之
+# 常量时间比较相等;为空保持内网无鉴权旧行为。/health 不鉴权(探针/外部监控用)。
+EXTRACTOR_TOKEN = os.environ.get("VOD_EXTRACTOR_TOKEN", "").strip()
 EXTRACTOR_SEMAPHORE = threading.BoundedSemaphore(MAX_CONCURRENT)
 # 并发连接数上限:ThreadingHTTPServer 每连接一线程,无上限时大量并发连接
 # (即使有 30s socket 超时)也会线性堆线程。超限的新连接直接关闭——yt-dlp
 # 并发只有 2,正常流量远到不了这个值,纯属资源防线。
 # `or "32"` 兜住空串:compose 用 ${VAR:-} 注入时键存在但值为空,os.environ.get
 # 的默认值对空串不生效,int("") 会在模块顶层炸掉进程(import 即死 → crash loop)。
-MAX_CONNECTIONS = max(4, int(os.environ.get("VOD_EXTRACTOR_MAX_CONNECTIONS") or "32"))
+MAX_CONNECTIONS = _int_env("VOD_EXTRACTOR_MAX_CONNECTIONS", 32, minimum=4)
 MAX_QUERY_BYTES = 128
 DEFAULT_SEARCH_LIMIT = 20
 MAX_SEARCH_LIMIT = 30
@@ -115,7 +144,15 @@ class ExtractorConfigError(RuntimeError):
 
     必须与请求方错误(ValueError→400)区分:配置错误返回 503,
     否则排障时会把服务端问题误判为客户端请求问题。
+    reason 字段随 503 响应返回给调用方分类:默认 config;
+    extractor 二进制不可用时为 extractor_unavailable。调用方(media_server)
+    对非空且非内容类的 reason 按基础设施故障处理,故必须带 reason,
+    缺失会被误判为"该视频受限"并负缓存。
     """
+
+    def __init__(self, message="extractor configuration error", reason="config"):
+        super().__init__(message)
+        self.reason = reason
 
 
 class ExtractorFailedError(RuntimeError):
@@ -147,7 +184,20 @@ FAILURE_EVENTS = collections.deque()  # (monotonic_ts, reason)
 ACTIVE_LOCK = threading.Lock()
 ACTIVE_STATS = {"in_flight": 0, "waiting": 0}
 SUCCESS_LOCK = threading.Lock()
-SUCCESS_STATS = {"total": 0, "last_at": None}
+SUCCESS_STATS = {
+    "total": 0,
+    "last_at": None,
+    "search_total": 0,
+    "search_last_at": None,
+    "extract_total": 0,
+    "extract_last_at": None,
+}
+
+
+def _prune_failure_events_locked(cutoff):
+    # 调用方必须持有 FAILURE_LOCK;从队头剪掉过期事件(deque 按时间单调入队)
+    while FAILURE_EVENTS and FAILURE_EVENTS[0][0] < cutoff:
+        FAILURE_EVENTS.popleft()
 
 
 def record_failure(reason):
@@ -157,13 +207,24 @@ def record_failure(reason):
         FAILURE_STATS["last_at"] = datetime.now(timezone.utc).isoformat()
         FAILURE_STATS["counts"][reason] = FAILURE_STATS["counts"].get(reason, 0) + 1
         FAILURE_EVENTS.append((time.monotonic(), reason))
+        # 写时顺带剪枝:不能只依赖读 /health 时剪枝,否则禁用健康检查的部署
+        # 下 deque 会随失败量无限增长。
+        _prune_failure_events_locked(time.monotonic() - FAILURE_WINDOW_SECONDS)
 
 
-def record_success():
-    """记录一次成功解析/搜索:配合 last_success_at 判断"上游是否已恢复"。"""
+def record_success(kind=None):
+    """记录一次成功解析/搜索:配合 last_success_at 判断"上游是否已恢复"。
+
+    kind 为 "search"/"extract" 时同步更新分计,供 /health 的
+    search_successes/extract_successes 与总计 successes 并存展示。
+    """
     with SUCCESS_LOCK:
         SUCCESS_STATS["total"] += 1
-        SUCCESS_STATS["last_at"] = datetime.now(timezone.utc).isoformat()
+        now = datetime.now(timezone.utc).isoformat()
+        SUCCESS_STATS["last_at"] = now
+        if kind in ("search", "extract"):
+            SUCCESS_STATS[f"{kind}_total"] = SUCCESS_STATS.get(f"{kind}_total", 0) + 1
+            SUCCESS_STATS[f"{kind}_last_at"] = now
 
 
 def success_snapshot():
@@ -179,8 +240,7 @@ def active_snapshot():
 def failure_window_snapshot(window_seconds=FAILURE_WINDOW_SECONDS):
     cutoff = time.monotonic() - window_seconds
     with FAILURE_LOCK:
-        while FAILURE_EVENTS and FAILURE_EVENTS[0][0] < cutoff:
-            FAILURE_EVENTS.popleft()
+        _prune_failure_events_locked(cutoff)
         counts = {}
         for _, reason in FAILURE_EVENTS:
             counts[reason] = counts.get(reason, 0) + 1
@@ -250,7 +310,8 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         self.started_at = time.monotonic()
-        if self.path == "/health":
+        if urlparse(self.path).path == "/health":
+            successes = success_snapshot()
             self.send_json(
                 200,
                 {
@@ -270,7 +331,16 @@ class Handler(BaseHTTPRequestHandler):
                     # 实时并发:waiting>0 说明槽位满在排队,in_flight 显示当前占用。
                     "active": active_snapshot(),
                     # 成功信号:last_at 可用于判断上游是否刚恢复(cookies/PO Token)。
-                    "successes": success_snapshot(),
+                    "successes": successes,
+                    # 分计:搜索成功不能掩盖解析仍在失败(或反之),两个端点各看各的。
+                    "search_successes": {
+                        "total": successes.get("search_total", 0),
+                        "last_at": successes.get("search_last_at"),
+                    },
+                    "extract_successes": {
+                        "total": successes.get("extract_total", 0),
+                        "last_at": successes.get("extract_last_at"),
+                    },
                     # 并发/超时配置:排查"第三台电视 503"时先看这里——
                     # 槽位满 + 排队超时才是 busy,不是视频问题。
                     "concurrency": {
@@ -282,17 +352,27 @@ class Handler(BaseHTTPRequestHandler):
                 },
             )
             return
+        # 未知路径:请求体未读,连接上剩余字节会污染 keep-alive 下一个请求,关连接
+        self.close_connection = True
         self.send_json(404, {"error": "not found"})
 
     def do_POST(self):
         self.started_at = time.monotonic()
-        if self.path not in {"/extract", "/search"}:
+        route_path = urlparse(self.path).path
+        if route_path not in {"/extract", "/search"}:
+            # 未知路径不读请求体:直接关连接,避免剩余 body 被当作下一请求行解析
+            self.close_connection = True
             self.send_json(404, {"error": "not found"})
+            return
+        if not self._is_authorized():
+            # 鉴权在读 body 前拦截:body 未读,关连接防 keep-alive 错位
+            self.close_connection = True
+            self.send_json(401, {"error": "unauthorized"})
             return
 
         try:
             payload = self.read_json_body()
-            if self.path == "/extract":
+            if route_path == "/extract":
                 url = payload.get("url")
                 if not isinstance(url, str) or not is_http_url(url):
                     self.send_json(400, {"error": "url must be an http(s) URL"})
@@ -308,7 +388,8 @@ class Handler(BaseHTTPRequestHandler):
                 query, limit = parse_search_payload(payload)
                 extracted = search_youtube(query, limit)
         except TimeoutError:
-            self.send_json(504, {"error": "extractor timed out"})
+            # 带 reason=timeout:调用方据此按基础设施故障处理(缺失会被误分类为视频受限)
+            self.send_json(504, {"error": "extractor timed out", "reason": "timeout"})
             return
         except RequestBodyTimeoutError as error:
             # 客户端慢发 body 撞上 socket 读超时:408 语义精确,不与上游超时
@@ -326,8 +407,9 @@ class Handler(BaseHTTPRequestHandler):
             self.send_json(503, {"error": str(error), "reason": "busy"})
             return
         except ExtractorConfigError as error:
-            # 服务端配置问题(如 cookies 不可用)是 503,不是客户端的 400
-            self.send_json(503, {"error": str(error)})
+            # 服务端配置问题(如 cookies 不可用)是 503,不是客户端的 400;
+            # 带 reason 供调用方区分 config/extractor_unavailable 等基础设施故障
+            self.send_json(503, {"error": str(error), "reason": error.reason})
             return
         except ExtractorFailedError as error:
             # 502 body 带 reason 分类(bot_check/rate_limited/...):media_server
@@ -342,8 +424,20 @@ class Handler(BaseHTTPRequestHandler):
             self.send_json(500, {"error": "internal error"})
             return
 
-        record_success()
+        record_success("extract" if route_path == "/extract" else "search")
         self.send_json(200, extracted)
+
+    def _is_authorized(self):
+        # 未配置 token 时保持内网无鉴权旧行为;比较用 bytes 避免非 ASCII 头触发
+        # hmac.compare_digest 对 str 的 ASCII 限制抛 TypeError。
+        if not EXTRACTOR_TOKEN:
+            return True
+        provided = self.headers.get("X-Vod-Extractor-Token", "")
+        if not isinstance(provided, str):
+            return False
+        return hmac.compare_digest(
+            provided.encode("utf-8"), EXTRACTOR_TOKEN.encode("utf-8")
+        )
 
     def read_json_body(self):
         try:
@@ -354,6 +448,9 @@ class Handler(BaseHTTPRequestHandler):
         if length <= 0:
             raise ValueError("request body is required")
         if length > MAX_REQUEST_BYTES:
+            # 超限 body 不读完直接拒绝:剩余字节会污染 keep-alive 的下一请求,
+            # 置关连接而不是尝试排空未知长度的剩余体。
+            self.close_connection = True
             raise ValueError("request body is too large")
         try:
             raw = self.rfile.read(length)
@@ -411,6 +508,25 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, format, *args):
         return
 
+    def version_string(self):
+        # 收敛指纹:不回显 Python 小版本号(默认实现含 sys_version)。
+        return self.server_version
+
+    def send_error(self, code, message=None, explain=None):
+        # 框架层错误(400 请求行语法错误、501 未实现方法、431 头超限等)统一
+        # 返回 JSON,且不回显 message 中的攻击者可控片段(默认实现会把坏请求行
+        # 原样嵌进 HTML 错误页)。
+        errors = {
+            400: "bad request",
+            401: "unauthorized",
+            404: "not found",
+            408: "request timeout",
+            431: "request header fields too large",
+            500: "internal error",
+            501: "not implemented",
+        }
+        self.send_json(code, {"error": errors.get(code, "error")})
+
 
 def is_http_url(value):
     parsed = urlparse(value)
@@ -425,10 +541,11 @@ def is_safe_target(value):
 
     判定策略:
     - 字面 IP:直接校验,私网/环回/链路本地/保留/组播/未指定一律拒绝。
-    - 域名:解析全部 A/AAAA 记录,**所有地址都命中私网才拒绝**;只要有任一
-      公网地址就放行(CDN 域名常返回混合的 IPv4 公网 + IPv6 占位记录,
-      如 YouTube 在国内返回 2001::1)。DNS 失败时交由 yt-dlp 自行处理。
-    注意:DNS 与实际请求之间存在 TOCTOU,但此处挡掉了纯内网目标。
+    - 域名:解析全部 A/AAAA 记录,**任一地址命中私网/保留即拒绝**;
+      DNS 失败或无可用解析结果 fail-closed 拒绝(旧"任一公网即放行/DNS 失败
+      放行"会让 yt-dlp 二次解析落到私网记录,混合记录正是重绑定攻击形态)。
+    注意:DNS 与实际请求之间仍有 TOCTOU 窗口,无法在应用层完全消除;
+    /extract 的 host 白名单是第二道防线。
     """
     parsed = urlparse(value)
     host = parsed.hostname
@@ -438,11 +555,11 @@ def is_safe_target(value):
     try:
         ip = ipaddress.ip_address(host)
     except ValueError:
-        # 域名:解析后只要有任一公网地址即放行
+        # 域名:全部解析地址都必须为非私网/保留地址才放行
         try:
             infos = socket.getaddrinfo(host, None)
         except socket.gaierror:
-            return True
+            return False
         has_any_address = False
         for info in infos:
             try:
@@ -450,11 +567,16 @@ def is_safe_target(value):
             except (ValueError, IndexError):
                 continue
             has_any_address = True
-            if not _is_private_or_reserved(ip):
-                return True
-        # 所有解析到的地址都是私网(或完全没解析到地址)→ 拒绝
-        return not has_any_address
+            if _is_private_or_reserved(ip):
+                return False
+        # 无任何可解析地址(含空结果/畸形记录)→ fail-closed
+        return has_any_address
     return not _is_private_or_reserved(ip)
+
+
+# CGNAT 共享地址段 100.64.0.0/10:Python ipaddress 不将其标为 is_private,
+# 但云厂商元数据/内网常驻该段(如 100.100.100.200),必须显式拒绝。
+_CGNAT_NETWORK = ipaddress.ip_network("100.64.0.0/10")
 
 
 def _is_private_or_reserved(ip):
@@ -465,6 +587,7 @@ def _is_private_or_reserved(ip):
         or ip.is_reserved
         or ip.is_multicast
         or ip.is_unspecified
+        or (ip.version == 4 and ip in _CGNAT_NETWORK)
     )
 
 
@@ -572,34 +695,48 @@ def run_extractor(url, single_video=True, timeout_seconds=None, need_cookies=Tru
 def _run_extractor(url, single_video, cookies_file, timeout_seconds=None):
     # start_new_session=True 让 yt-dlp 及其子进程(ffmpeg 等)独占进程组,
     # stop_process 用 os.killpg 杀整组,避免 SIGKILL 只杀主进程留下孤儿。
-    process = subprocess.Popen(
-        extractor_command(url, single_video, cookies_file=cookies_file),
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        start_new_session=True,
-    )
+    try:
+        process = subprocess.Popen(
+            extractor_command(url, single_video, cookies_file=cookies_file),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            start_new_session=True,
+        )
+    except OSError as error:
+        # 二进制缺失/不可执行是服务自身配置问题(503),不是请求方错误;
+        # 带 reason 且计数进失败统计,供 /health 与调用方告警分类。
+        record_failure("extractor_unavailable")
+        raise ExtractorConfigError(
+            "extractor unavailable", reason="extractor_unavailable"
+        ) from error
     try:
         stdout, stderr = read_limited_process_output(process, timeout_seconds)
     except TimeoutError:
         record_failure("timeout")
         raise
-    except RuntimeError:
-        # read_limited_process_output 的 RuntimeError 只有"输出超上限"一种
+    except RuntimeError as error:
+        # read_limited_process_output 的 RuntimeError 只有"输出超上限"一种;
+        # 转成带 reason 的 ExtractorFailedError 走 502+(reason),不再以裸 RuntimeError
+        # 丢失分类被调用方误判为内容类失败。
         record_failure("output_too_large")
-        raise
+        raise ExtractorFailedError("output_too_large", "extractor output is too large") from error
     if process.returncode != 0:
-        detail = stderr.decode("utf-8", errors="replace").strip()[:2000]
+        # 分类必须看完整 stderr(已截断在 64KB 内):先截断再分类会把后置的
+        # ERROR 行(如 bot_check)漏进 unknown,日志与异常 detail 再截 2000。
+        detail = stderr.decode("utf-8", errors="replace").strip()
         if detail:
-            log_internal(f"yt-dlp exited {process.returncode}: {detail}")
+            log_internal(f"yt-dlp exited {process.returncode}: {detail[:2000]}")
         reason = classify_failure(detail)
         record_failure(reason)
-        raise ExtractorFailedError(reason, detail)
+        raise ExtractorFailedError(reason, detail[:2000])
 
     try:
         return json.loads(stdout)
     except json.JSONDecodeError as error:
         record_failure("invalid_json")
-        raise RuntimeError("extractor returned invalid JSON") from error
+        raise ExtractorFailedError(
+            "invalid_json", "extractor returned invalid JSON"
+        ) from error
 
 
 def log_internal(message):
@@ -639,6 +776,20 @@ def writable_cookies_copy():
             shutil.copyfileobj(src, dst)
         os.chmod(path, 0o600)
         return path
+    except OSError as error:
+        # 源文件在 extractor_cookies_file 检查后被删/不可读等运行期变化:
+        # 归为配置错误(503)而非未捕获的 500。
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
+        raise ExtractorConfigError(
+            "configured cookies file is missing or not readable"
+        ) from error
     except BaseException:
         try:
             os.close(fd)
@@ -743,12 +894,21 @@ def read_limited_process_output(process, timeout_seconds=None):
 
 def stop_process(process):
     # 杀整个进程组(start_new_session=True 创建的),收掉 yt-dlp 派生的 ffmpeg
-    # 等子进程,避免孤儿继续消耗资源。进程组已失效时退回杀单个进程。
-    if process.poll() is None:
-        try:
-            os.killpg(os.getpgid(process.pid), signal.SIGKILL)
-        except (ProcessLookupError, PermissionError):
-            process.kill()
+    # 等子进程,避免孤儿继续消耗资源。先取 pgid 再判活:进程刚退出被回收时
+    # getpgid 抛 ProcessLookupError 直接跳过杀;僵尸子进程 pgid 仍可取到、
+    # poll() 会回收它并返回退出码而不再误杀。进程组失效时退回杀单个进程。
+    try:
+        pgid = os.getpgid(process.pid)
+    except (ProcessLookupError, PermissionError):
+        pgid = None
+    if pgid is not None:
+        if process.poll() is None:
+            try:
+                os.killpg(pgid, signal.SIGKILL)
+            except (ProcessLookupError, PermissionError):
+                process.kill()
+    elif process.poll() is None:
+        process.kill()
     try:
         process.wait(timeout=5)
     except subprocess.TimeoutExpired:
