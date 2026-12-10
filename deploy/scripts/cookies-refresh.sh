@@ -17,6 +17,9 @@ SUDO=""; [ "$(id -u)" -ne 0 ] && SUDO="sudo"
 URL="${1:-https://www.youtube.com/watch?v=jNQXAC9IVRw}"
 COOKIE="data/vod/youtube-cookies.txt"
 TMP="data/vod/cookies-refresh.tmp"
+ERR="$(mktemp)"
+# 退出时必清理临时副本（含失败路径），避免 cookies 副本长期残留
+trap 'rm -f "${TMP}" "${ERR}"' EXIT
 
 [ -f "$COOKIE" ] || { echo "cookies 不存在: $COOKIE"; exit 1; }
 OWNER="$(stat -c %u:%g "$COOKIE")"
@@ -24,7 +27,7 @@ MODE="$(stat -c %a "$COOKIE")"
 CID="$(docker compose --env-file versions.env --env-file .env ps -q vod_extractor)"
 [ -n "$CID" ] || { echo "vod_extractor 容器未运行"; exit 1; }
 NET="$(docker inspect "$CID" --format '{{range $k,$_ := .NetworkSettings.Networks}}{{$k}}{{end}}')"
-IMG="$(docker inspect "$CID" --format {{.Config.Image}})"
+IMG="$(docker inspect "$CID" --format '{{.Config.Image}}')"
 # cookie 文件常带受限属主/权限（如 640 非本用户），读取需提权
 $SUDO cp "$COOKIE" "$TMP"
 $SUDO chown "$(id -u):$(id -g)" "$TMP"
@@ -36,11 +39,13 @@ ARGS=()
 echo "刷新中: $URL"
 docker run --rm --user 0:0 --network "$NET" -v "$(pwd)/data/vod":/work -w /work \
   "$IMG" yt-dlp --cookies /work/cookies-refresh.tmp --no-warnings \
-  "${ARGS[@]}" --dump-single-json --no-playlist "$URL" \
-  > /dev/null 2>/tmp/cookies-refresh.err \
-  || { echo "刷新失败( cookies 可能已彻底失效，需浏览器重新导出):"; tail -5 /tmp/cookies-refresh.err; exit 1; }
+  ${ARGS[@]+"${ARGS[@]}"} --dump-single-json --no-playlist "$URL" \
+  > /dev/null 2>"${ERR}" \
+  || { echo "刷新失败( cookies 可能已彻底失效，需浏览器重新导出):"; tail -5 "${ERR}"; exit 1; }
 
+# 回写前先留时间戳备份（属主/权限与原文件一致），刷新写坏时可回滚
+BACKUP="data/vod/cookies.bak.$(date +%Y%m%d-%H%M%S).txt"
+$SUDO install -o "${OWNER%%:*}" -g "${OWNER##*:}" -m "$MODE" "$COOKIE" "$BACKUP"
 $SUDO install -o "${OWNER%%:*}" -g "${OWNER##*:}" -m "$MODE" "$TMP" "$COOKIE"
-rm -f "$TMP" /tmp/cookies-refresh.err
-echo "cookies 已刷新并回写: $COOKIE (属主/权限保持 $OWNER $MODE)；备份保留在 data/vod/cookies.bak.*.txt"
+echo "cookies 已刷新并回写: $COOKIE (属主/权限保持 ${OWNER} ${MODE})；原文件备份在 ${BACKUP}"
 echo '验证: cd deploy && make ps，并用 /health 的 cookies/age_seconds/解析成功率确认。'

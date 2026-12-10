@@ -128,6 +128,10 @@ if [ -z "${STORE_PASSWORD}" ] || [ -z "${KEY_PASSWORD}" ]; then
   echo "错误: keystore 口令 / key 口令不能为空" >&2
   exit 1
 fi
+if [ "${SKIP_TOKEN}" -eq 0 ] && [ -z "${APP_API_TOKEN:-}" ]; then
+  echo "错误: APP_API_TOKEN 不能为空(留空会覆盖既有 secret)；如已在网页配置请改用 --skip-token" >&2
+  exit 1
+fi
 
 echo "写入 secrets 到 ${TARGET_REPO} …"
 base64 < "${KEYSTORE_PATH}" | tr -d '\n' | gh secret set ANDROID_KEYSTORE_BASE64 --repo "${TARGET_REPO}"

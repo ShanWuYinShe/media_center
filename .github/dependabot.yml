@@ -1,0 +1,10 @@
+# GitHub Actions 升级提醒：只管 actions 版本（每周一次）。
+# 不加 docker/pip 生态：基础镜像与 Python 包（yt-dlp 等）版本以
+# deploy/versions.env 为唯一来源并有 scripts/check-version-pins.sh 守护，
+# 自动升级 PR 会与该约定冲突（镜像 tag 频繁小版本变动也无实际收益）。
+version: 2
+updates:
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    schedule:
+      interval: "weekly"
