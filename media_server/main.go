@@ -124,6 +124,9 @@ func (s *mediaServer) currentCredentials() []ProviderCredential {
 	if err != nil {
 		// 解析失败保留旧凭证(admin 侧原子写保证无半写文件,这里兜底
 		// 网络文件系统的极端时序)。
+		// 必须打日志:否则 admin 轮换已泄漏凭证但新文件写坏时,服务会
+		// 静默继续下发旧凭证,轮换失效且运维无信号(与启动期失败日志对齐)。
+		log.Printf("warning: reload credentials %q failed, keeping previous credentials: %v", s.credentialsPath, err)
 		return s.credentials
 	}
 	s.credentials = creds
@@ -198,6 +201,12 @@ func main() {
 	// YouTube 实时结果的封面 URL 改写为本机代理地址(需公网基址;未配置时
 	// 保持 i.ytimg.com 原始地址,即本地开发行为不变)。
 	server.yt.publicBase = config.PublicBaseURL
+	server.yt.vodExtractorToken = config.VODExtractorToken
+	if config.PublicBaseURL == "" {
+		// 未配公网基址时 App 更新下载地址由请求 Host/转发头推导(白名单或本地网段),
+		// 生产部署应显式配置 MEDIA_SERVER_PUBLIC_URL 以免落入推导路径。
+		log.Printf("warning: MEDIA_SERVER_PUBLIC_URL not set; deriving app download URLs from request host (allowed hosts / local nets only)")
+	}
 
 	if config.CredentialsPath != "" {
 		if creds, err := loadCredentials(config.CredentialsPath); err != nil {
@@ -385,9 +394,9 @@ func (s *mediaServer) serveAPI(w http.ResponseWriter, r *http.Request) {
 			status = http.StatusServiceUnavailable
 			payload["status"] = "degraded"
 			payload["catalog"] = "error"
-			// 错误原文可能含数据库路径,只回给容器 healthcheck 用的 /health;
-			// 公开可达的 /healthz 与 /api/health 只给 catalog=error 状态。
-			if r.URL.Path == "/health" {
+			// 错误原文可能含数据库路径,只回给直连源站的回环调用方(容器 healthcheck
+			// 走 127.0.0.1 直连);经公网反代的请求同样只给 catalog=error 状态,避免暴露路径细节。
+			if r.URL.Path == "/health" && isLoopbackRemote(r) {
 				if err := s.catalogErrorMessage(); err != nil {
 					payload["catalogError"] = err.Error()
 				}

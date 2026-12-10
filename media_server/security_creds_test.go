@@ -88,6 +88,9 @@ func TestProviderCredentialsRateLimit(t *testing.T) {
 	if rec.Code != http.StatusTooManyRequests {
 		t.Fatalf("status = %d, want 429 after limit", rec.Code)
 	}
+	if got := rec.Header().Get("Retry-After"); got != "60" {
+		t.Fatalf("Retry-After = %q, want 60", got)
+	}
 }
 
 // TestIsAllowedDownloadHost 验证 App 更新下载 Host 校验:

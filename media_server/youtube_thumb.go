@@ -136,12 +136,23 @@ type youtubeThumbProxy struct {
 
 	mu    sync.Mutex
 	cache *youtubeThumbCache
+
+	// flights 做同 key 单飞:未命中时并发请求共享一次回源,避免同图冷启动击穿。
+	flightMu sync.Mutex
+	flights  map[string]*youtubeThumbFlight
+}
+
+type youtubeThumbFlight struct {
+	done chan struct{}
+	data []byte
+	ok   bool
 }
 
 func newYouTubeThumbProxy() *youtubeThumbProxy {
 	return &youtubeThumbProxy{
-		client: &http.Client{Timeout: youtubeThumbFetchTimeout},
-		cache:  newYouTubeThumbCache(youtubeThumbCacheMax),
+		client:  &http.Client{Timeout: youtubeThumbFetchTimeout, CheckRedirect: publicRedirectPolicy},
+		cache:   newYouTubeThumbCache(youtubeThumbCacheMax),
+		flights: make(map[string]*youtubeThumbFlight),
 	}
 }
 
@@ -183,15 +194,43 @@ func (p *youtubeThumbProxy) cached(key string) ([]byte, bool) {
 }
 
 // fetchAndCache 回源取图并写入缓存;全部候选失败返回 false。
+// 同 key 并发请求经单飞合并为一次回源:等待者复用 leader 结果,leader 的取图
+// 脱绑其自身请求取消(单张图 client 超时兜底),避免一端断开让等待者陪跑失败。
 func (p *youtubeThumbProxy) fetchAndCache(ctx context.Context, videoID, quality string) ([]byte, bool) {
-	data := p.fetch(ctx, videoID, quality)
-	if data == nil {
-		return nil, false
+	key := videoID + "/" + quality
+	if data, ok := p.cached(key); ok {
+		return data, true
 	}
-	p.mu.Lock()
-	p.cache.put(videoID+"/"+quality, data)
-	p.mu.Unlock()
-	return data, true
+	p.flightMu.Lock()
+	if p.flights == nil {
+		p.flights = make(map[string]*youtubeThumbFlight)
+	}
+	if flight, ok := p.flights[key]; ok {
+		p.flightMu.Unlock()
+		select {
+		case <-flight.done:
+			return flight.data, flight.ok
+		case <-ctx.Done():
+			return nil, false
+		}
+	}
+	flight := &youtubeThumbFlight{done: make(chan struct{})}
+	p.flights[key] = flight
+	p.flightMu.Unlock()
+
+	data := p.fetch(context.WithoutCancel(ctx), videoID, quality)
+	ok := data != nil
+	if ok {
+		p.mu.Lock()
+		p.cache.put(key, data)
+		p.mu.Unlock()
+	}
+	p.flightMu.Lock()
+	flight.data, flight.ok = data, ok
+	delete(p.flights, key)
+	p.flightMu.Unlock()
+	close(flight.done)
+	return data, ok
 }
 
 // writeThumbImage 写出一张已取回的图片(边缘/客户端长缓存)。

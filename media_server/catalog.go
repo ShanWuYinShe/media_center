@@ -70,6 +70,9 @@ func OpenCatalog(path string) (*Catalog, error) {
 			"busy_timeout(5000)",
 			"journal_mode(WAL)",
 			"foreign_keys(ON)",
+			// 每条连接的页缓存上限 256KiB:容器只有 64M,连接数按 CPU 封顶后
+			// 每连接默认缓存可能成倍放大,显式压低与 resolve 缓存口径一致。
+			"cache_size(-256)",
 		},
 		// 事务一律 BEGIN IMMEDIATE:写事务在开始时就取得写锁,竞争方按
 		// busy_timeout 排队;DEFERRED 事务先读后写时,若期间有其他写者提交,
@@ -85,7 +88,9 @@ func OpenCatalog(path string) (*Catalog, error) {
 	// (各自 sqlite3_open_v2),并不存在驱动级全局串行;单连接会让一次慢查询
 	// 阻塞全部公开读。放宽到 CPU 数(至少 4),写竞争由 busy_timeout + 立即
 	// 事务兜底。
-	maxOpen := runtime.NumCPU()
+	// 连接数按 CPU 数取 min 封顶 8、至少 4:容器 cpus 配额下 NumCPU 可能远大于
+	// 实际并发需求,无界放宽只会成倍放大每连接的页缓存与内存占用(64M 容器)。
+	maxOpen := min(runtime.NumCPU(), 8)
 	if maxOpen < 4 {
 		maxOpen = 4
 	}

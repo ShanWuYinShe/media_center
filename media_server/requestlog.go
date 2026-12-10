@@ -34,7 +34,7 @@ func requestLogMiddleware(next http.Handler) http.Handler {
 				if err := recover(); err != nil {
 					slog.Error("handler panic recovered",
 						slog.String("method", r.Method),
-						slog.String("path", r.URL.Path),
+						slog.String("path", sanitizeLogPath(r.URL.Path)),
 						slog.Any("panic", err),
 						slog.String("stack", string(debug.Stack())),
 					)
@@ -62,7 +62,7 @@ func requestLogMiddleware(next http.Handler) http.Handler {
 		}
 		slog.Default().LogAttrs(r.Context(), level, "request",
 			slog.String("method", r.Method),
-			slog.String("path", r.URL.RequestURI()),
+			slog.String("path", sanitizeLogPath(r.URL.RequestURI())),
 			slog.Int("status", rec.status),
 			slog.Int64("duration_ms", duration),
 			slog.String("client_ip", clientIPFromRequest(r)),
@@ -159,6 +159,32 @@ func remoteIP(remoteAddr string) string {
 		return remoteAddr
 	}
 	return host
+}
+
+// isLoopbackRemote 判断请求是否直连源站的回环调用方(容器 healthcheck)。
+// 健康端点的敏感错误细节只对这类来源回显,经公网反代的同路径请求只回状态。
+func isLoopbackRemote(r *http.Request) bool {
+	ip := net.ParseIP(remoteIP(r.RemoteAddr))
+	return ip != nil && ip.IsLoopback()
+}
+
+// sanitizeLogPath 把播放流 token 段抹为 ***,避免 bearer token 随访问日志传播。
+// 流 URL 的 token 段位于 /providers/youtube/stream/ 之后、查询串之前。
+func sanitizeLogPath(path string) string {
+	const marker = "/providers/youtube/stream/"
+	idx := strings.Index(path, marker)
+	if idx < 0 {
+		return path
+	}
+	start := idx + len(marker)
+	end := start
+	for end < len(path) && path[end] != '/' && path[end] != '?' && path[end] != '#' {
+		end++
+	}
+	if start == end {
+		return path
+	}
+	return path[:start] + "***" + path[end:]
 }
 
 // isTrustedProxyIP 判断直连方是否位于内网(Docker bridge 网段属于 RFC1918

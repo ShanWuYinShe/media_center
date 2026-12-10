@@ -6,8 +6,9 @@ import (
 	"time"
 )
 
-// TestIPWindowLimiterCapacityGuard 锁定限流表容量守卫:表满时新 key 被拒、
-// 已有 key 判定不受影响、过期条目可被清理腾位(IPv6 源地址旋转下的内存
+// TestIPWindowLimiterCapacityGuard 锁定限流表容量守卫:表满且无过期可清时
+// 淘汰重置时间(start)最早的条目接纳新 key(而非拒新),表大小恒定、
+// 过期条目可被清理腾位(IPv6 源地址旋转下的内存
 // 无界增长回归)。
 func TestIPWindowLimiterCapacityGuard(t *testing.T) {
 	l := newIPWindowLimiter(2, time.Minute)
@@ -16,12 +17,20 @@ func TestIPWindowLimiterCapacityGuard(t *testing.T) {
 			t.Fatalf("key %d 在表未满时应被放行", i)
 		}
 	}
-	// 表已满:新 key 拒绝(清理后仍满)。
-	if l.allow("new-ip-after-full") {
-		t.Fatal("表满后新 key 应被拒绝")
+	// 表已满:新 key 被淘汰最旧条目后接纳,表大小保持上限。
+	if !l.allow("new-ip-after-full") {
+		t.Fatal("表满后新 key 应被淘汰最旧条目并放行")
 	}
-	// 已有 key 的判定不受容量守卫影响:limit=2,第二次请求仍在限内。
-	if !l.allow(keyFor(0)) {
+	l.mu.Lock()
+	n := len(l.entries)
+	_, hasNew := l.entries["new-ip-after-full"]
+	l.mu.Unlock()
+	if n != maxLimiterEntries || !hasNew {
+		t.Fatalf("淘汰后表大小应保持 %d 且含新 key,实际 n=%d hasNew=%v", maxLimiterEntries, n, hasNew)
+	}
+	// 未被淘汰的已有 key 判定不受容量守卫影响:limit=2,第二次请求仍在限内。
+	// (插入顺序下最旧的 key(0) 是本次淘汰对象,改用最后一个 key 验证已有条目语义。)
+	if !l.allow(keyFor(maxLimiterEntries - 1)) {
 		t.Fatal("已有 key 的正常请求不应被容量守卫拒绝")
 	}
 	// 过期腾位:窗口过期后旧条目可被清理,新 key 恢复放行。

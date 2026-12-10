@@ -34,6 +34,9 @@ type AppConfig struct {
 	// vod_extractor(yt-dlp HTTP 封装)内网基址,如 http://vod_extractor:8790。
 	// 为空时 youtube 的搜索/解析端点均返回 NOT_CONFIGURED。
 	VODExtractorURL string
+	// 调用内网 vod_extractor 的共享令牌(env MEDIA_SERVER_VOD_EXTRACTOR_TOKEN),
+	// 非空时随请求以 X-Vod-Extractor-Token 头发送;为空则不带头。
+	VODExtractorToken string
 	// YouTube resolve 成功结果的持久缓存(SQLite,独立于 catalog)。默认
 	// data/resolve-cache.db;设为 "off" 关闭。纯可重建数据,关闭不影响功能。
 	ResolveCacheDBPath string
@@ -87,6 +90,7 @@ func loadAppConfig() (AppConfig, error) {
 		AppAPIToken:           strings.TrimSpace(os.Getenv("MEDIA_SERVER_APP_API_TOKEN")),
 		AllowedPublicHosts:    splitList(os.Getenv("MEDIA_SERVER_ALLOWED_HOSTS")),
 		VODExtractorURL:       strings.TrimRight(strings.TrimSpace(os.Getenv("MEDIA_SERVER_VOD_EXTRACTOR_URL")), "/"),
+		VODExtractorToken:     strings.TrimSpace(os.Getenv("MEDIA_SERVER_VOD_EXTRACTOR_TOKEN")),
 		ResolveCacheDBPath:    resolveCacheDB,
 	}
 	return cfg, nil

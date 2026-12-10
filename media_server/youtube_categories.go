@@ -107,7 +107,11 @@ func (s *mediaServer) handleYouTubeCategoryVideos(w http.ResponseWriter, r *http
 		s.writeYouTubeCircuitOpen(w, retryAfter, "UPSTREAM_UNAVAILABLE", "YouTube 服务暂不可用，请稍后重试。")
 		return
 	}
-	if !s.youtubeSearchLimiter.allow(clientIPFromRequest(r)) {
+	searchLimiter := s.youtubeSearchLimiter
+	if searchLimiter == nil {
+		searchLimiter = defaultYouTubeSearchLimiter
+	}
+	if !searchLimiter.allow(clientIPFromRequest(r)) {
 		s.youtubeCircuit().releaseProbe()
 		w.Header().Set("Retry-After", "60")
 		s.writeError(w, &apiError{Status: http.StatusTooManyRequests, Code: "RATE_LIMITED", Message: "分类加载过于频繁，请稍后再试。"})
@@ -125,14 +129,23 @@ func (s *mediaServer) handleYouTubeCategoryVideos(w http.ResponseWriter, r *http
 			// 请求方自己断开(切分类/退出),不是上游故障:不写响应、不记熔断。
 			return
 		case isExtractorBusy(err):
+			// 繁忙说明 extractor 可达:与搜索/解析路径一致记成功,归还半开探测名额,
+			// 否则探测名额会被占满至超时(90s)拖住全站实时通道。
+			s.youtubeCircuit().recordSuccess()
 			s.writeYouTubeBusy(w)
 		case errors.Is(err, context.DeadlineExceeded):
+			// 本端点 12s 预算耗尽只是本地等待超时,上游单飞仍在后台续跑:
+			// 不记成功也不记失败,仅归还半开探测名额,让下一请求立即重新探测。
+			s.youtubeCircuit().releaseProbe()
 			w.Header().Set("Retry-After", "5")
 			s.writeError(w, &apiError{Status: http.StatusServiceUnavailable, Code: "CONTENT_PREPARING", Message: "内容准备中，请稍后重试。"})
 		case classifyYouTubeFailure(err) == youtubeFailureInfra:
 			s.youtubeCircuit().recordInfraFailure(youtubeFailureLabel(err), time.Now())
 			s.writeYouTubeUnavailable(w, "UPSTREAM_UNAVAILABLE", "YouTube 服务暂不可用，请稍后重试。")
 		default:
+			// 内容类失败说明 extractor 已完整跑完并给出判定(可达),
+			// 与搜索路径一致记成功以关闭半开探测。
+			s.youtubeCircuit().recordSuccess()
 			s.writeError(w, &apiError{Status: http.StatusBadGateway, Code: "UPSTREAM_ERROR", Message: "YouTube 搜索暂不可用,请稍后再试。"})
 		}
 		return

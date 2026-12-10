@@ -47,6 +47,9 @@ const (
 	// 空闲连接回收:拉流是长连接,但不能让空闲连接无限期占用 fd。
 	youtubeStreamIdleConnTimeout = 90 * time.Second
 	youtubeStreamMaxIdleConns    = 16
+	// 每 IP 同时进行的拉流上限:正常播放至多视频+音轨两路,上限 4 给拖动/重试留余量;
+	// token 泄漏时至少把单 IP 的带宽代理并发压住(端点本身仍保持不验 App-Token)。
+	youtubeStreamMaxPerIP = 4
 )
 
 // streamEntry 是一条 token → googlevideo 直链映射。
@@ -64,11 +67,17 @@ type youtubeStreamProxy struct {
 	entries    map[string]streamEntry
 	order      []string          // LRU 顺序,头部最近使用、尾部最久未用
 	byUpstream map[string]string // upstream URL → token,同一直链重复 resolve 复用同一 token
+
+	// ipMu 保护每 IP 在途拉流计数(归零即删除条目,表体积随活跃 IP 有界)。
+	ipMu     sync.Mutex
+	ipActive map[string]int
 }
 
 func newYouTubeStreamProxy() *youtubeStreamProxy {
 	return &youtubeStreamProxy{
 		client: &http.Client{
+			// 对外拉流跟随重定向时只许 https 公网目标(见 upstream_redirect.go)。
+			CheckRedirect: publicRedirectPolicy,
 			Transport: &http.Transport{
 				DialContext: (&net.Dialer{Timeout: youtubeStreamDialTimeout}).DialContext,
 				// 首响应头超时:连接建立但上游不吐头的兜底。
@@ -81,6 +90,32 @@ func newYouTubeStreamProxy() *youtubeStreamProxy {
 		},
 		entries:    make(map[string]streamEntry),
 		byUpstream: make(map[string]string),
+		ipActive:   make(map[string]int),
+	}
+}
+
+// acquireIP 登记一路在途拉流;该 IP 已达上限时返回 false。
+func (p *youtubeStreamProxy) acquireIP(ip string) bool {
+	p.ipMu.Lock()
+	defer p.ipMu.Unlock()
+	if p.ipActive == nil {
+		p.ipActive = make(map[string]int)
+	}
+	if p.ipActive[ip] >= youtubeStreamMaxPerIP {
+		return false
+	}
+	p.ipActive[ip]++
+	return true
+}
+
+// releaseIP 注销一路在途拉流;计数归零时删条目,保持表体积有界。
+func (p *youtubeStreamProxy) releaseIP(ip string) {
+	p.ipMu.Lock()
+	defer p.ipMu.Unlock()
+	if n := p.ipActive[ip]; n <= 1 {
+		delete(p.ipActive, ip)
+	} else {
+		p.ipActive[ip] = n - 1
 	}
 }
 
@@ -191,6 +226,15 @@ func (p *youtubeStreamProxy) lookup(token string) string {
 // serve 透传一次播放流请求:转发 Range,流式回传字节。
 // 客户端断开会通过 r.Context() 取消上游请求,无 goroutine 泄漏。
 func (p *youtubeStreamProxy) serve(w http.ResponseWriter, r *http.Request, token string) {
+	// 每 IP 并发上限:token 是 bearer 形态(泄漏即可拉流),上限把单 IP 的
+	// 带宽放大压住;计数覆盖整个流式转发周期,结束/失败均归还。
+	ip := clientIPFromRequest(r)
+	if !p.acquireIP(ip) {
+		w.Header().Set("Retry-After", "10")
+		writeErrorEnvelope(w, &apiError{Status: http.StatusTooManyRequests, Code: "RATE_LIMITED", Message: "播放流请求过于频繁,请稍后再试。"})
+		return
+	}
+	defer p.releaseIP(ip)
 	upstream := p.lookup(token)
 	if upstream == "" {
 		writeErrorEnvelope(w, &apiError{Status: http.StatusNotFound, Code: "STREAM_UNAVAILABLE", Message: "播放流不存在或已过期。"})

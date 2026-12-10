@@ -28,6 +28,7 @@ FROM alpine:${ALPINE_VERSION}
 WORKDIR /app
 
 RUN sed -i 's#dl-cdn.alpinelinux.org#mirrors.aliyun.com#g' /etc/apk/repositories \
+    && grep -q 'mirrors.aliyun.com' /etc/apk/repositories \
     && apk add --no-cache ca-certificates wget \
     && adduser -D -u 10001 appuser \
     && mkdir -p /config /cache /app/data \

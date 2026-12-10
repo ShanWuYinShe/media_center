@@ -186,6 +186,11 @@ ORDER BY cm.position ASC, v.native_id ASC`, provider, collectionID)
 
 // Collections 返回某 provider(空=全部)的合集快照,供内部导出/备份。
 func (c *Catalog) Collections(provider string) ([]CollectionExport, error) {
+	return c.CollectionsContext(context.Background(), provider)
+}
+
+// CollectionsContext 是 Collections 的请求上下文版本(导出路径用,见 EachMemberContext)。
+func (c *Catalog) CollectionsContext(ctx context.Context, provider string) ([]CollectionExport, error) {
 	if c == nil {
 		return nil, nil
 	}
@@ -204,7 +209,7 @@ WHERE 1=1`
 		args = append(args, provider)
 	}
 	query += ` ORDER BY c.provider ASC, c.collection_id ASC, cm.position ASC`
-	rows, err := c.db.Query(query, args...)
+	rows, err := c.db.QueryContext(catalogRequestContext(ctx), query, args...)
 	if err != nil {
 		return nil, fmt.Errorf("query collections: %w", err)
 	}
