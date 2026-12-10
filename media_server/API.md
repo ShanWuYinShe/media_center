@@ -37,7 +37,7 @@
 | 503 | `SERVICE_BUSY` | 并发满载：catalog 搜索闸门，或 youtube 实时端点排队等不到 vod_extractor 并发槽（带 `Retry-After`，稍后重试即可） |
 | 503 | `RESOLVE_UNAVAILABLE` / `UPSTREAM_UNAVAILABLE` | youtube 实时通道**基础设施类**故障（cookies 失效/风控/extractor 不可达/超时/配置错误）：带 `Retry-After`，可安全重试；不按视频负缓存，连续失败会触发进程级熔断（见 `/healthz` 的 `youtube` 字段） |
 | 503 | `CONTENT_PREPARING` | youtube 分类端点 12s 服务端预算内未拿到结果（冷缓存）：带 `Retry-After: 5`，后台单飞会继续填充缓存，稍后重试直接命中 |
-| 503 | `CATALOG_UNAVAILABLE` | catalog 暂不可用（启动打开失败等）：目录相关端点返回 503（`no-store`）而不是 200 空目录，客户端可重试；服务端会后台退避重开（成功后自动恢复、无需重启进程），`/healthz` 显示 `catalog=error`（具体原因只在 `/health` 回显） |
+| 503 | `CATALOG_UNAVAILABLE` | catalog 暂不可用（启动打开失败等）：目录相关端点返回 503（`no-store`）而不是 200 空目录，客户端可重试；服务端会后台退避重开（成功后自动恢复、无需重启进程），`/healthz` 显示 `catalog=error`（具体原因只在回环来源的 `/health` 回显） |
 | 503 | `UPDATE_UNAVAILABLE` | App 更新清单损坏（JSON/sha256 非法）或 APK 缺失：更新检查与下载端点均返回 503 而不是静默 204 / 404，`/healthz` 显示 `appUpdate=error` |
 | 410 | `APK_VERSION_GONE` | APK 下载的版本令牌 `v` 与当前 manifest 不匹配（发版后旧地址）：客户端应重新检查更新，不再返回当前 APK |
 | 503 | `TIMEOUT` | 单个 API 请求超过服务端 75s 硬超时（防慢查询/卡住 handler 拖垮服务；超时响应为同一 JSON 包络，可安全重试） |
@@ -70,7 +70,7 @@ type VideoSummary = {
 
 ### `GET /healthz`（无版本前缀）
 
-无鉴权存活探针，同时可诊断 catalog 状态。公开路径 `/health`、`/api/health` 响应结构一致；仅 `/health`（容器 healthcheck 用）在 catalog 故障时附带 `catalogError` 原因。
+无鉴权存活探针，同时可诊断 catalog 状态。公开路径 `/health`、`/api/health` 响应结构一致；仅回环来源的 `/health`（容器 healthcheck 用）在 catalog 故障时附带 `catalogError` 原因，经反向代理或公网访问只给状态。
 
 ```json
 {
@@ -111,7 +111,7 @@ type VideoSummary = {
 `resolveLastMs`/`resolveAvgMs`/`resolveCount` 为真实上游解析的最近/平均/累计耗时（毫秒），
 `searchLastMs` 为最近一次上游搜索（含分类预热）耗时——用于判断"慢在解析还是慢在缓存失效"。
 
-`catalog` 取值：`ok`（数据库已打开）、`disabled`（未配置 DB）、`error`（配置了 DB 但打开失败）。`error` 时 HTTP 状态为 **503**，`status` 为 `degraded`——服务仍能响应 503，但这是必须告警的故障态；服务端每 30s→5min 退避重开数据库，成功后自动恢复 `ok`，无需重启进程。`catalogError` 文字原因（可能含数据库路径）只在 `/health` 返回，公网可达的 `/healthz` 与 `/api/health` 只给状态。
+`catalog` 取值：`ok`（数据库已打开）、`disabled`（未配置 DB）、`error`（配置了 DB 但打开失败）。`error` 时 HTTP 状态为 **503**，`status` 为 `degraded`——服务仍能响应 503，但这是必须告警的故障态；服务端每 30s→5min 退避重开数据库，成功后自动恢复 `ok`，无需重启进程。`catalogError` 文字原因（可能含数据库路径）只在回环来源的 `/health` 返回，公网可达的 `/healthz`、`/api/health` 与非回环的 `/health` 都只给状态。
 `appUpdate` 的判定按清单文件 mtime/size 缓存：探针每次只 stat 清单，清单变化后才重新解析与校验 APK。
 
 `bilibiliSearch` 是 B 站全站实时搜索的失败观测：`failuresTotal` 为单调累计失败次数（nav 密钥获取、签名、上游 403 风控、接口改版都计入），`lastFailure`/`lastFailureAt` 为最近一次失败原因与时间（UTC）。正常使用时不变或缓慢增长；**持续快速增长意味着 B 站风控升级或接口改版**，搜索端点会持续 502——此时应升级 yt-dlp 相关组件或临时下线 B 站搜索入口。
