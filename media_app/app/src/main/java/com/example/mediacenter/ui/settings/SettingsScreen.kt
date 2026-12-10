@@ -13,6 +13,7 @@ import androidx.compose.foundation.layout.requiredHeight
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
@@ -250,6 +251,10 @@ fun SettingsScreen(onBack: () -> Unit) {
         runCatching { backFocus.requestFocus() }
     }
 
+    // 列表状态跨 Activity 重建保留滚动位置(rememberLazyListState 内部走 Saveable);
+    // 其余页面状态仍用 remember,不做更大面积 saveable 化。
+    val settingsListState = rememberLazyListState()
+
     Column(modifier = Modifier.fillMaxSize()) {
         Row(
             modifier = Modifier.fillMaxWidth().padding(horizontal = ScreenHorizontalPadding, vertical = ScreenVerticalPadding),
@@ -284,6 +289,7 @@ fun SettingsScreen(onBack: () -> Unit) {
         }
 
         LazyColumn(
+            state = settingsListState,
             modifier = Modifier.fillMaxSize(),
             contentPadding = PaddingValues(bottom = 32.dp),
         ) {

@@ -71,6 +71,7 @@ internal object PlaybackWarmup {
     private suspend fun warmOne(url: String, headers: Map<String, String>) = withContext(Dispatchers.IO) {
         val startedAtMs = System.currentTimeMillis()
         val conn = (URL(url).openConnection() as? HttpURLConnection) ?: return@withContext
+        var reusableConnection = false
         try {
             conn.connectTimeout = CONNECT_TIMEOUT_MS
             conn.readTimeout = READ_TIMEOUT_MS
@@ -82,15 +83,22 @@ internal object PlaybackWarmup {
             val code = conn.responseCode
             val finalHost = conn.url.host
             if (code in 200..299) {
-                // 读完小响应,连接才能归还平台连接池供播放器复用。
+                // 读完小响应,连接才能归还平台连接池供播放器复用;读完(EOF 或够 Range 上限)
+                // 才标记可复用,finally 不再 disconnect——那会掐掉刚归还连接池的 TLS 连接,
+                // 预热等于白做。异常或没读完时 reusableConnection 保持 false,仍走 disconnect。
                 conn.inputStream?.use { input ->
                     val buffer = ByteArray(1024)
                     var total = 0
+                    var endReached = false
                     while (total < WARM_RANGE_BYTES) {
                         val read = input.read(buffer)
-                        if (read < 0) break
+                        if (read < 0) {
+                            endReached = true
+                            break
+                        }
                         total += read
                     }
+                    reusableConnection = endReached || total >= WARM_RANGE_BYTES
                 }
             }
             AppLog.i(
@@ -98,7 +106,7 @@ internal object PlaybackWarmup {
                 "media warmup $finalHost in ${System.currentTimeMillis() - startedAtMs}ms (http=$code)",
             )
         } finally {
-            conn.disconnect()
+            if (!reusableConnection) conn.disconnect()
         }
     }
 

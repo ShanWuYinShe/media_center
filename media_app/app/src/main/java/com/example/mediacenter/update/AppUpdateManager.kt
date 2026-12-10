@@ -10,6 +10,7 @@ import com.example.mediacenter.log.AppLog
 import com.example.mediacenter.net.AppHttpClient
 import java.io.File
 import java.io.FileOutputStream
+import java.net.URI
 import java.security.MessageDigest
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.ensureActive
@@ -112,20 +113,11 @@ class AppUpdateManager(
     /** apkUrl 必须是 https 且 host 与 API 基址一致;不满足视为投毒,拒绝下载(fail-closed)。 */
     private fun validateApkUrlHost(update: AppUpdateInfo) {
         val expectedHost = runCatching { api.baseUrl.toUri().host }.getOrNull()
-        if (expectedHost.isNullOrEmpty()) {
-            // 原 assert 行为是静默跳过校验;改为 fail-closed:基址非法本身就该暴露
-            AppLog.w("Update", "refusing apk download: api base url host unknown")
-            throw IllegalStateException("api base url host unknown")
-        }
-        val apkScheme = runCatching { update.apkUrl.toUri().scheme }.getOrNull()
-        if (!apkScheme.equals("https", ignoreCase = true)) {
-            AppLog.w("Update", "refusing apk download: scheme $apkScheme is not https")
-            throw IllegalStateException("apk url scheme is not https")
-        }
-        val apkHost = runCatching { update.apkUrl.toUri().host }.getOrNull()
-        if (apkHost != null && !apkHost.equals(expectedHost, ignoreCase = true)) {
-            AppLog.w("Update", "refusing apk download: host $apkHost != api host $expectedHost")
-            throw IllegalStateException("apk url host mismatch")
+        try {
+            validateApkUrlHost(update.apkUrl, expectedHost)
+        } catch (e: IllegalStateException) {
+            AppLog.w("Update", "refusing apk download: ${e.message}")
+            throw e
         }
     }
 
@@ -233,6 +225,26 @@ class AppUpdateManager(
             }
         }
         return digest.digest().joinToString("") { "%02x".format(it) }
+    }
+}
+
+/**
+ * APK 下载同源校验(纯函数,便于单测):apkUrl 必须是 https 且 host 与参照 host 一致。
+ * host 解析为 null(畸形 URL/无 host)同样拒绝——原实现 `apkHost != null && 不一致`
+ * 在 null 时放行是 fail-open,改为 fail-closed;基址 host 未知也拒绝。
+ */
+internal fun validateApkUrlHost(apkUrl: String, expectedHost: String?) {
+    if (expectedHost.isNullOrEmpty()) {
+        throw IllegalStateException("api base url host unknown")
+    }
+    val uri = runCatching { URI(apkUrl) }.getOrNull()
+        ?: throw IllegalStateException("apk url invalid")
+    if (!uri.scheme.equals("https", ignoreCase = true)) {
+        throw IllegalStateException("apk url scheme is not https")
+    }
+    val apkHost = uri.host
+    if (apkHost == null || !apkHost.equals(expectedHost, ignoreCase = true)) {
+        throw IllegalStateException("apk url host mismatch")
     }
 }
 
