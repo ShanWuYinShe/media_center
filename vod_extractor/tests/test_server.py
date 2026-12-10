@@ -49,7 +49,7 @@ class IsSafeTargetLiteralIPTest(unittest.TestCase):
         self.assertTrue(server.is_safe_target("https://142.250.196.110/x"))
 
     def test_private_ranges_denied(self):
-        for ip in ("192.168.1.10", "10.0.0.5", "172.16.0.1", "172.31.255.255"):
+        for ip in ("192.168.1.10", "10.0.0.5", "172.16.0.1", "172.31.255.255", "100.64.0.1", "100.100.100.200"):
             with self.subTest(ip=ip):
                 self.assertFalse(server.is_safe_target(f"http://{ip}/x"))
 
@@ -81,35 +81,48 @@ class IsSafeTargetLiteralIPTest(unittest.TestCase):
 
 
 class IsSafeTargetDomainTest(unittest.TestCase):
-    """域名分支：解析所有记录，全私网才拒绝；任一公网即放行。"""
+    """域名分支：fail-closed——任一私网/保留地址即拒绝，DNS 失败/无结果也拒绝。"""
 
     def test_all_private_records_denied(self):
         with mock.patch.object(server.socket, "getaddrinfo",
                                return_value=addrinfos("192.168.0.1", "10.1.2.3")):
             self.assertFalse(server.is_safe_target("https://internal.example.com/x"))
 
-    def test_mixed_records_allowed(self):
-        # CDN 常返回混合记录（如 YouTube 在国内返回 2001::1 占位 + 公网 IPv4）
+    def test_mixed_records_denied(self):
+        # fail-closed：混合记录只要有一条私网就拒绝（旧"任一公网即放行"正是
+        # DNS 重绑定/二次解析落私网的形态）。含 2001::1 这类特殊段同样拒绝：
+        # Python 将其标为 is_private，该地区解析环境会整体 400，需靠白名单内
+        # 域名在部署机解析器上返回真公网地址（见残余风险）。
         with mock.patch.object(server.socket, "getaddrinfo",
                                return_value=addrinfos("192.168.0.1", "2001::1", "8.8.8.8")):
-            self.assertTrue(server.is_safe_target("https://cdn.example.com/x"))
+            self.assertFalse(server.is_safe_target("https://cdn.example.com/x"))
+
+    def test_empty_dns_result_denied(self):
+        with mock.patch.object(server.socket, "getaddrinfo", return_value=[]):
+            self.assertFalse(server.is_safe_target("https://empty.example.com/x"))
+
+    def test_cgnat_record_denied(self):
+        # CGNAT 100.64.0.0/10 不算 Python is_private，但常驻云元数据地址，必须拒绝
+        with mock.patch.object(server.socket, "getaddrinfo",
+                               return_value=addrinfos("100.100.100.200")):
+            self.assertFalse(server.is_safe_target("https://meta.example.com/x"))
 
     def test_all_public_allowed(self):
         with mock.patch.object(server.socket, "getaddrinfo",
                                return_value=addrinfos("142.250.196.110", "2607:f8b0:4004::1")):
             self.assertTrue(server.is_safe_target("https://www.youtube.com/x"))
 
-    def test_dns_failure_allowed(self):
-        # DNS 失败交由 yt-dlp 自行处理，不在此拦截
+    def test_dns_failure_denied(self):
+        # DNS 失败 fail-closed（旧实现放行交 yt-dlp 处理，会被重绑定利用）
         with mock.patch.object(server.socket, "getaddrinfo",
                                side_effect=socket.gaierror("no dns")):
-            self.assertTrue(server.is_safe_target("https://no-resolve.example.com/x"))
+            self.assertFalse(server.is_safe_target("https://no-resolve.example.com/x"))
 
-    def test_unparseable_records_only_allowed(self):
-        # 解析结果全是无法解析的畸形地址 → 视同没解析到地址 → 与 DNS 失败同策略放行
+    def test_unparseable_records_only_denied(self):
+        # 解析结果全是无法解析的畸形地址 → 无任何可用地址 → fail-closed 拒绝
         infos = [(socket.AF_INET, None, None, "", ("not-an-ip", 0))]
         with mock.patch.object(server.socket, "getaddrinfo", return_value=infos):
-            self.assertTrue(server.is_safe_target("https://weird.example.com/x"))
+            self.assertFalse(server.is_safe_target("https://weird.example.com/x"))
 
     def test_no_dns_query_for_literal_ip(self):
         # 字面 IP 不应触发 DNS 查询
@@ -127,7 +140,9 @@ class IsPrivateOrReservedTest(unittest.TestCase):
             "172.15.255.255": False,
             "172.32.0.0": False,
             "239.255.255.255": True,
-            "100.64.0.1": False,  # CGNAT 段不算 is_private
+            "100.64.0.1": True,  # CGNAT 段显式拒绝（Python is_private 不覆盖）
+            "100.127.255.255": True,
+            "100.128.0.0": False,  # CGNAT 段上界之外
         }
         for addr, expected in cases.items():
             with self.subTest(addr=addr):
@@ -406,6 +421,14 @@ class ReadJsonBodyTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             handler.read_json_body()
 
+    def test_too_large_body_closes_connection(self):
+        # 超限拒绝时不读完 body：剩余字节会污染 keep-alive 下一请求，必须关连接
+        handler = self._handler_with_length(str(server.MAX_REQUEST_BYTES + 1))
+        handler.close_connection = False
+        with self.assertRaises(ValueError):
+            handler.read_json_body()
+        self.assertTrue(handler.close_connection)
+
     def test_body_read_timeout_raises_request_body_timeout(self):
         handler = self._handler_with_length("16")
 
@@ -603,6 +626,61 @@ class ExtractorFailedReasonTest(unittest.TestCase):
         snap = server.failure_snapshot()
         snap["counts"]["timeout"] = 999
         self.assertEqual(server.failure_snapshot()["counts"]["timeout"], 1)
+
+
+class EnvIntParsingTest(unittest.TestCase):
+    """统一 _int_env 回归：子进程真实 import 验证坏值回落默认、负值钳制、空串回落。
+    覆盖全部 import 期 int 变量（此前只有 VOD_EXTRACTOR_MAX_CONNECTIONS 的空串用例）。
+    """
+
+    def _import_attr(self, var, value, attr):
+        env = dict(os.environ)
+        env[var] = value
+        proc = subprocess.run(
+            [sys.executable, "-B", "-c", f"import server; print(server.{attr})"] ,
+            capture_output=True,
+            text=True,
+            env=env,
+            cwd=os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+            timeout=30,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        return proc.stdout.strip()
+
+    def test_bad_values_fall_back_to_defaults(self):
+        cases = [
+            ("PORT", "PORT", "8790"),
+            ("VOD_EXTRACTOR_TIMEOUT_MS", "TIMEOUT_SECONDS", "60"),
+            ("VOD_EXTRACTOR_MAX_OUTPUT_BYTES", "MAX_OUTPUT_BYTES", str(8 * 1024 * 1024)),
+            ("VOD_EXTRACTOR_MAX_CONCURRENT", "MAX_CONCURRENT", "2"),
+            ("VOD_EXTRACTOR_QUEUE_TIMEOUT_MS", "QUEUE_TIMEOUT_MS", "3000"),
+            ("VOD_EXTRACTOR_SEARCH_TIMEOUT_MS", "SEARCH_TIMEOUT_SECONDS", "20"),
+            ("VOD_EXTRACTOR_MAX_CONNECTIONS", "MAX_CONNECTIONS", "32"),
+        ]
+        for var, attr, expected in cases:
+            with self.subTest(var=var):
+                self.assertEqual(self._import_attr(var, "abc", attr), expected)
+
+    def test_negative_values_clamped(self):
+        cases = [
+            ("VOD_EXTRACTOR_MAX_OUTPUT_BYTES", "MAX_OUTPUT_BYTES", "1"),
+            ("VOD_EXTRACTOR_MAX_CONCURRENT", "MAX_CONCURRENT", "1"),
+            ("VOD_EXTRACTOR_QUEUE_TIMEOUT_MS", "QUEUE_TIMEOUT_MS", "0"),
+            ("VOD_EXTRACTOR_TIMEOUT_MS", "TIMEOUT_SECONDS", "1"),
+            ("VOD_EXTRACTOR_SEARCH_TIMEOUT_MS", "SEARCH_TIMEOUT_SECONDS", "1"),
+            ("VOD_EXTRACTOR_MAX_CONNECTIONS", "MAX_CONNECTIONS", "4"),
+        ]
+        for var, attr, expected in cases:
+            with self.subTest(var=var):
+                self.assertEqual(self._import_attr(var, "-5", attr), expected)
+
+    def test_empty_values_fall_back(self):
+        self.assertEqual(self._import_attr("VOD_EXTRACTOR_TIMEOUT_MS", "", "TIMEOUT_SECONDS"), "60")
+        self.assertEqual(
+            self._import_attr("VOD_EXTRACTOR_MAX_OUTPUT_BYTES", "", "MAX_OUTPUT_BYTES"),
+            str(8 * 1024 * 1024),
+        )
+        self.assertEqual(self._import_attr("PORT", "", "PORT"), "8790")
 
 
 if __name__ == "__main__":

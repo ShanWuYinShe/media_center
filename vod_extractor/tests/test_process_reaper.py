@@ -88,6 +88,7 @@ class ReadLimitedProcessOutputTest(unittest.TestCase):
 
     def test_pipe_fds_closed_after_return(self):
         # 异常路径(超时/超限)也要关闭管道 fd,不依赖 Popen 的 GC 回收
+        original = server.TIMEOUT_SECONDS
         proc = self._track(spawn("import time; time.sleep(60)"))
         server.TIMEOUT_SECONDS = 1
         try:
@@ -97,7 +98,7 @@ class ReadLimitedProcessOutputTest(unittest.TestCase):
                 # fd 已关闭:再读应报错,而非静默挂着
                 proc.stdout.fileno()
         finally:
-            server.TIMEOUT_SECONDS = 30
+            server.TIMEOUT_SECONDS = original
 
 
 class RunExtractorRealSubprocessTest(unittest.TestCase):
