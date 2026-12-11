@@ -74,7 +74,7 @@ jobs:
       - uses: actions/checkout@v7
 
       # JDK 17 与 media_app build.gradle.kts 的 sourceCompatibility/jvmTarget 一致；
-      # setup-java 版本以 repos/actions/setup-java 最新 release 为准（当前 v6.0.1）
+      # setup-java 版本以 repos/actions/setup-java 最新 release 为准（当前 v6.3.0）
       - uses: actions/setup-java@v6.3.0
         with:
           distribution: temurin
