@@ -44,6 +44,28 @@ media_server/Dockerfile 与 `.github/workflows/ci.yml` 的同名字段仍一致
 （compose 的 `:?` 守卫会在缺键时直接报错，绕过 Makefile 的裸 compose 调用
 必须 `--env-file versions.env`）。
 
+## 客户端拉流慢的分辨口径
+
+播放卡顿/黑屏转圈时，先分清是「客户端到边缘的链路」还是「流代理本身」，三者用同一条命令量，避免把网络问题误判成代码问题：
+
+```bash
+# ① 服务器 → 上游 googlevideo（跟随 302），正常应有数 MB/s
+#    先取一条上游直链：docker run --rm --network media_center_backend ... yt-dlp -g <url>
+curl -sL -o /dev/null -r 0-2097151 -w 'speed=%{speed_download}B/s\n' "<googlevideo 直链>"
+
+# ② 客户端网络 → 边缘（同一域名下的大文件，例如 APK 下载）
+curl -s -o /dev/null -r 0-2097151 -w 'speed=%{speed_download}B/s\n' \
+  'https://media.chaoset.com/api/v1/app/download?variant=legacy'
+
+# ③ 客户端网络 → 边缘（流代理）
+curl -s -o /dev/null -r 0-2097151 -w 'ttfb=%{time_starttransfer}s speed=%{speed_download}B/s\n' \
+  '<resolve 返回的 stream URL>'
+```
+
+判据：②慢而①快 → 跨网链路问题（CF 边缘/运营商/优选 IP），换网络或换时段复测，不要改服务端；②快而③慢 → 才是流代理或 nginx 的问题（查 nginx buffering、并发上限 429、上游 range 行为）。
+
+注意：宿主机自身出口慢时，模拟器/真机的所有测量都会一起慢——先在同一台机器上量 ②，再判断客户端表现。
+
 ## 发版即上线
 
 发版（tag）不只在 GitHub 构建 APK，**服务端也必须切到同一版本**：App 已升级而后端仍跑旧代码时，
