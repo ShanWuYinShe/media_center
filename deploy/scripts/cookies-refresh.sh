@@ -9,13 +9,14 @@
 #   需在 deploy/ 目录的宿主机上执行（make cookies-refresh）。
 set -euo pipefail
 cd "$(dirname "$0")/.."
-# .env 的值可能含分号（extractor-args 的两个键值对），直接 source 会被 bash 当成
+# .env 的值可能含分号（多个 extractor 命名空间以 ; 分隔），直接 source 会被 bash 当成
 # 命令分隔符执行；只按行提取所需变量原文，不做 shell 求值。
 VOD_EXTRACTOR_EXTRACTOR_ARGS="$(grep -E '^VOD_EXTRACTOR_EXTRACTOR_ARGS=' .env 2>/dev/null | head -1 | cut -d= -f2- || true)"
 # .env 未设置该变量时，回落到与 docker-compose.yml 中 VOD_EXTRACTOR_EXTRACTOR_ARGS
-# 默认值相同的字符串；修改默认值时两处必须同步。
+# 默认值相同的字符串；修改默认值时两处必须同步。历史的 youtube:player_client=web
+# 段已移除（旧实现下该段不生效；显式单客户端实测成功率更低，见部署记录）。
 if [ -z "${VOD_EXTRACTOR_EXTRACTOR_ARGS:-}" ]; then
-  VOD_EXTRACTOR_EXTRACTOR_ARGS='youtubepot-bgutilhttp:base_url=http://bgutil_pot:4416;youtube:player_client=web'
+  VOD_EXTRACTOR_EXTRACTOR_ARGS='youtubepot-bgutilhttp:base_url=http://bgutil_pot:4416'
 fi
 
 SUDO=""; [ "$(id -u)" -ne 0 ] && SUDO="sudo"
@@ -53,7 +54,26 @@ chmod 600 "$TMP"
 
 ARGS=()
 if [ -n "${VOD_EXTRACTOR_EXTRACTOR_ARGS:-}" ]; then
-  ARGS=(--extractor-args "$VOD_EXTRACTOR_EXTRACTOR_ARGS")
+  # 与 vod_extractor/server.py 一致:按 ";" 拆分,每段一个 --extractor-args
+  # (单个 flag 只能承载一个命名空间,多段拼进一个 flag 时后面的段不生效);
+  # 空段/纯空白段跳过,段首尾空白去除。
+  _remaining="${VOD_EXTRACTOR_EXTRACTOR_ARGS}"
+  while [ -n "${_remaining}" ]; do
+    case "${_remaining}" in
+      *';'*)
+        _part="${_remaining%%;*}"
+        _remaining="${_remaining#*;}"
+        ;;
+      *)
+        _part="${_remaining}"
+        _remaining=""
+        ;;
+    esac
+    _part="$(printf '%s' "${_part}" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')"
+    [ -n "${_part}" ] || continue
+    ARGS+=(--extractor-args "${_part}")
+  done
+  unset _remaining _part
 fi
 
 # 用 GNU timeout 给每次探针解析设 120s 上限（防挂死）；macOS 无 GNU timeout 时

@@ -262,11 +262,60 @@ class ExtractorCommandTest2(unittest.TestCase):
         self.assertEqual(command[-1], "https://www.youtube.com/watch?v=x")
 
     def test_extractor_args_appended_when_configured(self):
+        # 单段串:向后兼容,生成恰好 1 个 --extractor-args flag。
         with mock.patch.object(server, "EXTRACTOR_ARGS", "youtube:player_client=tv"), \
              mock.patch.object(server, "extractor_cookies_file", return_value=None):
             command = server.extractor_command("https://www.youtube.com/watch?v=x")
+        self.assertEqual(command.count("--extractor-args"), 1)
         index = command.index("--extractor-args")
         self.assertEqual(command[index + 1], "youtube:player_client=tv")
+
+    def test_extractor_args_two_segments_split_into_separate_flags(self):
+        # 单个 --extractor-args 只能承载一个 extractor 命名空间:两段必须
+        # 拆成两个独立 flag 且保持顺序,否则后一段会被嵌进第一个
+        # extractor 的参数字典而失效(实证:youtube:player_client 不生效)。
+        with mock.patch.object(
+            server,
+            "EXTRACTOR_ARGS",
+            "youtubepot-bgutilhttp:base_url=http://bgutil_pot:4416"
+            ";youtube:player_client=web",
+        ), mock.patch.object(server, "extractor_cookies_file", return_value=None):
+            command = server.extractor_command("https://www.youtube.com/watch?v=x")
+        values = [
+            command[index + 1]
+            for index, arg in enumerate(command)
+            if arg == "--extractor-args"
+        ]
+        self.assertEqual(
+            values,
+            [
+                "youtubepot-bgutilhttp:base_url=http://bgutil_pot:4416",
+                "youtube:player_client=web",
+            ],
+        )
+
+    def test_extractor_args_empty_segments_skipped(self):
+        # 空段/纯空白段跳过,不生成空 flag;其余段顺序不变。
+        for raw in ("a:1;;b:2", "a:1; ;b:2", " ;a:1;\t;b:2; "):
+            with self.subTest(raw=raw), \
+                 mock.patch.object(server, "EXTRACTOR_ARGS", raw), \
+                 mock.patch.object(server, "extractor_cookies_file", return_value=None):
+                command = server.extractor_command("https://www.youtube.com/watch?v=x")
+            values = [
+                command[index + 1]
+                for index, arg in enumerate(command)
+                if arg == "--extractor-args"
+            ]
+            self.assertEqual(values, ["a:1", "b:2"])
+
+    def test_extractor_args_empty_string_adds_no_flag(self):
+        # 空串(及纯空白)不生成任何 --extractor-args flag。
+        for raw in ("", "   "):
+            with self.subTest(raw=raw), \
+                 mock.patch.object(server, "EXTRACTOR_ARGS", raw), \
+                 mock.patch.object(server, "extractor_cookies_file", return_value=None):
+                command = server.extractor_command("https://www.youtube.com/watch?v=x")
+            self.assertNotIn("--extractor-args", command)
 
     def test_cookies_appended_when_available(self):
         with mock.patch.object(server, "EXTRACTOR_ARGS", ""), \
