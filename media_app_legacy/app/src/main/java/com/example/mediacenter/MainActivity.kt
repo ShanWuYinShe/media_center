@@ -36,6 +36,7 @@ import com.example.mediacenter.ui.theme.DetailFocusTarget
 import com.example.mediacenter.ui.theme.HomeFocusArea
 import com.example.mediacenter.ui.theme.HomeFocusTarget
 import com.example.mediacenter.update.AppUpdateManager
+import com.example.mediacenter.update.UpdateCheckGuard
 import com.example.mediacenter.update.UpdateCheckResult
 import com.example.mediacenter.update.UpdateDownloadResult
 import java.io.File
@@ -535,9 +536,10 @@ class MainActivity : ComponentActivity() {
      * 播放/详情/搜索页可见时不启动(下载 + 可能的弹窗会打扰观看);离开播放页
      * 回首页的 render 会再次触发(见 render 的 else 分支)。force=true 是启动兜底。
      *
-     * manual=true 表示用户在「系统诊断信息」弹窗里主动点「检查更新」或失败弹窗点
-     * 「重试」:不受一次性守卫与首页内容限制,且无论结果都给明确反馈
-     * (自动检查「发现新版本」照常弹安装框,「已是最新」保持静默不打扰用户)。
+     * manual=true 表示用户在设置页或「系统诊断信息」弹窗里主动点「检查更新」、
+     * 或失败弹窗点「重试」:不受一次性守卫、首页内容与设置页守卫限制,且无论
+     * 结果都给明确反馈;播放/详情/搜索页仍挡,不会在播放时弹窗打断。
+     * (自动检查「发现新版本」照常弹安装框,「已是最新」保持静默不打扰用户。)
      */
     private fun maybeStartUpdateCheck(force: Boolean = false, manual: Boolean = false) {
         // 并发守卫:自动检查与手动检查可能交叉触发,重复进入会叠出多个结果弹窗。
@@ -551,7 +553,17 @@ class MainActivity : ComponentActivity() {
         }
         if (updateCheckStarted && !manual) return
         val state = currentState
-        if (state.playing != null || state.selected != null || searchVisible || settingsVisible) return
+        // 页面守卫:播放/详情/搜索仍挡手动检查;设置页仅挡自动检查——设置页的
+        // 「检查更新」是手动操作,挡住会永久无反应(设置页上 settingsVisible 恒为真)。
+        if (
+            UpdateCheckGuard.isBlocked(
+                playing = state.playing != null,
+                selected = state.selected != null,
+                searchVisible = searchVisible,
+                settingsVisible = settingsVisible,
+                manual = manual,
+            )
+        ) return
         // 手动检查是用户明确操作:首页为空/加载失败时也要给结果反馈。
         if (!force && !manual && state.items.isEmpty()) return
         updateCheckStarted = true
@@ -566,9 +578,9 @@ class MainActivity : ComponentActivity() {
             }
             when (result) {
                 // 自动检查已是最新保持静默;手动检查必须明确告知。
-                UpdateCheckResult.NoUpdate -> if (manual) showUpdateInfo("已是最新版本")
+                UpdateCheckResult.NoUpdate -> if (manual) showUpdateInfo("已是最新版本", manual)
                 // 检查失败统一弹「更新失败 + 原因 + 重试」,不再只能「知道了」。
-                is UpdateCheckResult.Failed -> showUpdateFailure(result.message) { retryUpdateCheck() }
+                is UpdateCheckResult.Failed -> showUpdateFailure(result.message, manual) { retryUpdateCheck() }
                 // 发现新版本先询问(体积 + 说明),用户点「更新」才下载。
                 is UpdateCheckResult.Available -> showUpdateAvailableDialog(result.info) {
                     beginUpdateDownload(result.info)
@@ -610,19 +622,39 @@ class MainActivity : ComponentActivity() {
 
     /**
      * 更新失败提示:弹窗带与失败阶段匹配的「重试」;播放/详情/搜索中先记下
-     * (连同重试动作),回首页再弹,避免抢播放/详情焦点。
+     * (连同重试动作),回首页再弹,避免抢播放/详情焦点。手动检查(manual=true)
+     * 在设置页直接弹,不等回首页(结果推迟到离开设置页才反馈等于无反应)。
      */
-    private fun showUpdateFailure(message: String, retry: () -> Unit) {
-        if (currentState.playing != null || currentState.selected != null || searchVisible || settingsVisible) {
+    private fun showUpdateFailure(message: String, manual: Boolean = false, retry: () -> Unit) {
+        if (
+            UpdateCheckGuard.isBlocked(
+                playing = currentState.playing != null,
+                selected = currentState.selected != null,
+                searchVisible = searchVisible,
+                settingsVisible = settingsVisible,
+                manual = manual,
+            )
+        ) {
             pendingUpdateFailure = PendingUpdateFailure(message, retry)
         } else {
             showUpdateFailureDialog(message, retry)
         }
     }
 
-    /** 无损提示(如手动检查的「已是最新版本」):同样避免在播放/详情里抢焦点。 */
-    private fun showUpdateInfo(message: String) {
-        if (currentState.playing != null || currentState.selected != null || searchVisible || settingsVisible) {
+    /**
+     * 无损提示(如手动检查的「已是最新版本」):同样避免在播放/详情里抢焦点;
+     * 手动检查在设置页直接弹(见 showUpdateFailure 的说明)。
+     */
+    private fun showUpdateInfo(message: String, manual: Boolean = false) {
+        if (
+            UpdateCheckGuard.isBlocked(
+                playing = currentState.playing != null,
+                selected = currentState.selected != null,
+                searchVisible = searchVisible,
+                settingsVisible = settingsVisible,
+                manual = manual,
+            )
+        ) {
             pendingUpdateMessage = message
         } else {
             showUpdateMessage(message)
