@@ -17,6 +17,7 @@ YouTube 对数据中心 IP 的**播放解析**触发 "Sign in to confirm you're 
 排查 bot_check 的实测口径：
 
 - **先分清是「单个视频被墙」还是「会话/出口被墙」**：同一 cookies 在同一时间窗内，个别视频（如 dQw4w9WgXcQ）可解析、其余多个视频 2–4s 内即 bot_check，属视频维度 + 会话级风控叠加，**不是 cookies 文件损坏**。用 3–5 个不同视频交叉验证再下结论。
+- **会话被墙时的恢复路径（无需手工导出）**：在任一已登录 YouTube 的机器上，用 yt-dlp 直接从浏览器 cookie 库导出——`yt-dlp --cookies-from-browser firefox --cookies /tmp/yt-cookies.txt --skip-download <任意视频>`（Firefox/Safari 的 cookie 库不加密，可直接读取；Chrome 在 macOS 上需要钥匙串授权，会弹系统对话框）。导出后核对关键字段存在（`grep -c 'LOGIN_INFO\|SAPISID'`，只看计数不打印值），`scp` 上传到服务器，用 `sudo install -o <原属主> -g <原组> -m 640 /tmp/yt-cookies.txt data/vod/youtube-cookies.txt` 覆盖（先 `cp -p` 备份）；容器只读挂载、每次请求复制，**无需重启**。验收：`/health` 的 `age_seconds` 归零 + 用 3 个此前 bot_check 的视频交叉调 `/extract` 全部返回 options。注：浏览器导出的 jar 含多域（约 40KB），yt-dlp 回写时会裁剪到 YouTube 域，属正常。
 - **恢复旧 cookies 备份无法恢复解析**：实测同一出口 IP 下，当前文件与完整备份在 5 视频 × 7 配置矩阵中逐格结果一致；会话被墙时备份同样被墙。只有**浏览器重新导出全新 cookies**（必须含 `LOGIN_INFO`/SAPISID 类字段，仅 `make cookies-refresh` 回写会话 token 不改变登录态）才有机会恢复。
 - **不要用显式单 `player_client` 救急**：实测 `youtube:player_client=web/tv/mweb/web_safari` 均为 0/5 成功，而默认客户端集为 1/5——显式单客户端会砍掉多客户端兜底，比现状更差。
 - **`--extractor-args` 单 flag 只承载一个命名空间**（已修为按 `;` 拆分成多个 flag）：把 `youtubepot-bgutilhttp:...;youtube:player_client=...` 写在一个 flag 里时，第二段会被嵌进第一个 extractor 的字典而**静默失效**；排查时先确认配置真的生效（容器内解析 args 或看 `_configuration_arg('player_client', ie_key='youtube')`）。
