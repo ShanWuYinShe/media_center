@@ -756,7 +756,14 @@ def extractor_command(target, single_video=True, cookies_file=_USE_CONFIG_COOKIE
         # 搜索结果是一个"播放列表":flat 模式只抓列表页(快),绝不逐个解析视频。
         command.append("--flat-playlist")
     if EXTRACTOR_ARGS:
-        command.extend(["--extractor-args", EXTRACTOR_ARGS])
+        # yt-dlp 单个 --extractor-args 只能承载一个 extractor 命名空间:
+        # 多个命名空间拼进同一个 flag 时,后面的段会被嵌进第一个
+        # extractor 的参数字典而失效。故按 ";" 拆分,每段生成一个独立
+        # flag(保持顺序;空段/纯空白段跳过)。单段时与拆分前完全一致。
+        for extractor_arg in EXTRACTOR_ARGS.split(";"):
+            extractor_arg = extractor_arg.strip()
+            if extractor_arg:
+                command.extend(["--extractor-args", extractor_arg])
     if cookies_file is _USE_CONFIG_COOKIES:
         cookies_file = extractor_cookies_file()
     if cookies_file:

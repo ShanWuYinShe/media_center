@@ -211,9 +211,11 @@ services:
       # 超时避免慢搜索长期占槽。默认值见 vod_extractor/README.md「Runtime limits」。
       - VOD_EXTRACTOR_QUEUE_TIMEOUT_MS=${VOD_EXTRACTOR_QUEUE_TIMEOUT_MS:-3000}
       - VOD_EXTRACTOR_SEARCH_TIMEOUT_MS=${VOD_EXTRACTOR_SEARCH_TIMEOUT_MS:-20000}
-      # 默认用 web 客户端 + bgutil PO Token provider；覆盖时必须保留
-      # youtubepot-bgutilhttp:base_url(插件默认找 127.0.0.1)。
-      - VOD_EXTRACTOR_EXTRACTOR_ARGS=${VOD_EXTRACTOR_EXTRACTOR_ARGS:-youtubepot-bgutilhttp:base_url=http://bgutil_pot:4416;youtube:player_client=web}
+      # 默认只配 bgutil PO Token provider；覆盖时必须保留
+      # youtubepot-bgutilhttp:base_url(插件默认找 127.0.0.1)。历史的
+      # youtube:player_client=web 段已移除(旧实现下该段不生效;显式单
+      # 客户端实测成功率更低,见部署记录),默认部署行为与此前等价。
+      - VOD_EXTRACTOR_EXTRACTOR_ARGS=${VOD_EXTRACTOR_EXTRACTOR_ARGS:-youtubepot-bgutilhttp:base_url=http://bgutil_pot:4416}
       - VOD_EXTRACTOR_COOKIES_FILE=${VOD_EXTRACTOR_COOKIES_FILE:-}
       # 与 media_server 的 MEDIA_SERVER_VOD_EXTRACTOR_TOKEN 同值互调令牌(留空不启用)
       - VOD_EXTRACTOR_TOKEN=${VOD_EXTRACTOR_TOKEN:-}
