@@ -1349,6 +1349,32 @@ class MediaViewModel(private val repository: MediaRepositoryApi) : ViewModel() {
         }
         detailsJob?.cancel()
         recoveryJob?.cancel()
+        // YouTube 的一次解析返回全档直链,切档可直接复用已解析档位、立即续播;
+        // 重新解析要多等一次网络往返(实测 12~50s),是切档卡顿的主因之一。
+        // B 站每档 durl 需按 qn 单独请求,不能复用(见 QualitySwitch 的判据)。
+        val reused = QualitySwitch.reuseTarget(
+            provider = repository.currentProvider,
+            options = mutableState.value.selected?.playbackOptions.orEmpty(),
+            targetQn = stream.qn,
+        )
+        if (reused != null) {
+            currentPlaybackQn = reused.qn
+            mutableState.update { state ->
+                if (state.selected?.id != selected.id) return@update state
+                state.copy(
+                    loading = false,
+                    switchingQuality = false,
+                    errorIsQualitySwitch = false,
+                    failedQualityQn = 0,
+                    recoveringPlayback = false,
+                    playing = reused,
+                    playingVideo = video ?: state.playingVideo,
+                )
+            }
+            AppLog.i("Playback", "switchQuality reused resolved qn=${reused.qn} (skip re-resolve)")
+            refreshResumeInfo()
+            return
+        }
         detailsJob = viewModelScope.launch {
             mutableState.update {
                 it.copy(
