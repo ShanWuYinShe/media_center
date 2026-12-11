@@ -47,9 +47,12 @@ const (
 	// 空闲连接回收:拉流是长连接,但不能让空闲连接无限期占用 fd。
 	youtubeStreamIdleConnTimeout = 90 * time.Second
 	youtubeStreamMaxIdleConns    = 16
-	// 每 IP 同时进行的拉流上限:正常播放至多视频+音轨两路,上限 4 给拖动/重试留余量;
-	// token 泄漏时至少把单 IP 的带宽代理并发压住(端点本身仍保持不验 App-Token)。
-	youtubeStreamMaxPerIP = 4
+	// 每 IP 同时进行的拉流上限。流是长连接(实测单请求可占 60~600s):正常播放
+	// 占视频+音轨两路,切清晰度/续播时旧连接要过几秒才真正断开,叠加预取/重试
+	// 很容易瞬时有 4~6 路并存——上限 4 会在切档时误伤(实测 legacy 切档被 429
+	// 打断四次)。取 8:足够覆盖单机峰值,同时仍把 token 泄漏时的单 IP 带宽代理
+	// 并发压住(端点本身仍保持不验 App-Token)。
+	youtubeStreamMaxPerIP = 8
 )
 
 // streamEntry 是一条 token → googlevideo 直链映射。
