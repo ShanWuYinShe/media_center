@@ -8,7 +8,7 @@ WORKDIR /app
 # 此默认仅用于脱离编排直接 docker build 的场景,因此必须与 versions.env
 # 保持同值——否则裸 docker build 会静默装入旧版 yt-dlp,而 yt-dlp 正是
 # YouTube 风控对抗最关键的一环。
-ARG YT_DLP_VERSION=2026.10.26
+ARG YT_DLP_VERSION=2026.12.06
 # YouTube 签名/n challenge 求解需要 JS runtime(Deno)与 yt-dlp-ejs；
 # PO Token 由 bgutil-ytdlp-pot-provider 插件向独立 bgutil 容器请求。
 ARG DENO_VERSION=2.7.4-r2
