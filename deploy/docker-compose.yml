@@ -181,7 +181,11 @@ services:
         limits:
           # Deno 求解 YouTube 签名/n challenge 需要额外内存；256M 会被 OOM kill。
           memory: 768M
-          cpus: "0.5"
+          # 单次解析的墙钟约 80% 是两次 deno JSC 求解（签名/n challenge），
+          # 0.5 CPU 会把求解放大约 3 倍：同一容器实测 0.5→2 CPU，解析中位
+          # 35.9s→13.4s。宿主 4 核、CFS 限额只是上限（不预留），故放宽到 2
+          # 让求解突发跑满；与 search 共享该配额的关系见 server.py 并发槽。
+          cpus: "2"
           # yt-dlp 会派生 ffmpeg/deno 等子进程,进程数上限放宽留余量
           pids: 192
     security_opt:
