@@ -304,10 +304,15 @@ class PlayerViewModel(
      * [AdaptiveQuality.autoSwitchTarget]。自动切档走内部选择(本地换源优先,
      * 未命中才按 qn 重新解析),不触发手动暂停。
      */
-    fun onBandwidthSample(sampleKbps: Long, bufferedMs: Long) {
+    /**
+     * @param canSwitch 当前是否 READY 且 playWhenReady;缓冲中也照常采样(否则弱网下
+     *   带宽估计永远是 0),但只在顺畅播放时才调档。
+     */
+    fun onBandwidthSample(sampleKbps: Long, bufferedMs: Long, canSwitch: Boolean) {
         if (sampleKbps <= 0) return
         estimateKbps = BandwidthHistoryCore.nextEstimate(estimateKbps, sampleKbps)
         bandwidthContext?.let { BandwidthStore.saveEstimate(it, estimateKbps) }
+        if (!canSwitch) return
         if (autoQualitySuspended) return
         val result = _uiState.value.playbackResult ?: return
         val current = result.options.firstOrNull() ?: return

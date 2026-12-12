@@ -291,20 +291,20 @@ class PlayerViewModelTest {
         assertEquals(480, vm.uiState.value.playbackResult?.options?.firstOrNull()?.qn)
 
         // 缓冲不足 4s:不升档(浅缓冲下切档转圈最容易被看到)。
-        vm.onBandwidthSample(sampleKbps = 20_000, bufferedMs = 1_000)
+        vm.onBandwidthSample(sampleKbps = 20_000, bufferedMs = 1_000, canSwitch = true)
         assertEquals(480, vm.uiState.value.playbackResult?.options?.firstOrNull()?.qn)
 
         // 缓冲足够:逐档升到 720P(不一步到顶)。
-        vm.onBandwidthSample(sampleKbps = 20_000, bufferedMs = 10_000)
+        vm.onBandwidthSample(sampleKbps = 20_000, bufferedMs = 10_000, canSwitch = true)
         assertEquals(720, vm.uiState.value.playbackResult?.options?.firstOrNull()?.qn)
 
         // 冷却内(20s)不再动作:保持 720P,不会立刻继续升到 1080P。
-        vm.onBandwidthSample(sampleKbps = 20_000, bufferedMs = 10_000)
+        vm.onBandwidthSample(sampleKbps = 20_000, bufferedMs = 10_000, canSwitch = true)
         assertEquals(720, vm.uiState.value.playbackResult?.options?.firstOrNull()?.qn)
 
         // 冷却过后再次采样:再升一档到 1080P;全程本地换源,不重新解析。
         nowMs += 21_000
-        vm.onBandwidthSample(sampleKbps = 20_000, bufferedMs = 10_000)
+        vm.onBandwidthSample(sampleKbps = 20_000, bufferedMs = 10_000, canSwitch = true)
         assertEquals(1080, vm.uiState.value.playbackResult?.options?.firstOrNull()?.qn)
         assertEquals(listOf("A"), repo.resolvedIds)
     }
@@ -327,7 +327,7 @@ class PlayerViewModelTest {
 
         // 之后即使带宽充足且缓冲足够,也不再自动改档。
         nowMs += 30_000
-        vm.onBandwidthSample(sampleKbps = 20_000, bufferedMs = 10_000)
+        vm.onBandwidthSample(sampleKbps = 20_000, bufferedMs = 10_000, canSwitch = true)
         advanceUntilIdle()
         assertEquals(720, vm.uiState.value.playbackResult?.options?.firstOrNull()?.qn)
     }
@@ -345,7 +345,7 @@ class PlayerViewModelTest {
 
         // 手动档优先,不被慢网估计改成 480P;采样充足也不自动升到 1080P。
         assertEquals(720, vm.uiState.value.playbackResult?.options?.firstOrNull()?.qn)
-        vm.onBandwidthSample(sampleKbps = 20_000, bufferedMs = 10_000)
+        vm.onBandwidthSample(sampleKbps = 20_000, bufferedMs = 10_000, canSwitch = true)
         assertEquals(720, vm.uiState.value.playbackResult?.options?.firstOrNull()?.qn)
     }
 
@@ -370,7 +370,7 @@ class PlayerViewModelTest {
 
         // 系统降档不算手动选档:冷却过后带宽充足仍能自动升回 720P。
         nowMs += 21_000
-        vm.onBandwidthSample(sampleKbps = 20_000, bufferedMs = 10_000)
+        vm.onBandwidthSample(sampleKbps = 20_000, bufferedMs = 10_000, canSwitch = true)
         assertEquals(720, vm.uiState.value.playbackResult?.options?.firstOrNull()?.qn)
     }
 
@@ -392,7 +392,7 @@ class PlayerViewModelTest {
         // 1080P 的降档阈值是码率的 85%(3825),第三次采样后跌破 → 自动降到 720P。
         repeat(3) {
             nowMs += 21_000
-            vm.onBandwidthSample(sampleKbps = 1_000, bufferedMs = 10_000)
+            vm.onBandwidthSample(sampleKbps = 1_000, bufferedMs = 10_000, canSwitch = true)
         }
         assertEquals(720, vm.uiState.value.playbackResult?.options?.firstOrNull()?.qn)
     }

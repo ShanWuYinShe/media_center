@@ -106,7 +106,7 @@ internal fun PlayerContent(
     isLoading: Boolean,
     onSelectQuality: (Int) -> Unit,
     // 自适应清晰度采样回调(带宽估计 Kbit/s,缓冲深度 ms),由顺畅播放采样循环驱动。
-    onBandwidthSample: (Long, Long) -> Unit,
+    onBandwidthSample: (Long, Long, Boolean) -> Unit,
     onSelectPage: (Int) -> Unit,
     onRetryResolve: () -> Unit,
     // 连续播放失败时尝试降一档清晰度,返回是否已切换(见 PlayerViewModel)。
@@ -345,20 +345,23 @@ internal fun PlayerContent(
     // PlaybackBandwidth 同进程桥读取(MediaController 没有 bandwidthMeter)。
     // BUFFERING/ENDED/暂停/出错都会让 isPlaying 变 false,effect 自动取消即停采样;
     // 页面退出时协程取消,不泄漏。
-    LaunchedEffect(controller, isPlaying) {
-        if (!isPlaying) return@LaunchedEffect
+    LaunchedEffect(controller) {
+        // 采样循环跟着 controller 走,而不是「正在播放」:弱网大部分时间在 BUFFERING,
+        // 只在 isPlaying 时采样会让带宽估计永远是 0,起播自适应永远不触发。
+        // 是否允许调档由 canSwitch(READY + playWhenReady)决定。
         while (true) {
             delay(BANDWIDTH_SAMPLE_INTERVAL_MS)
             val c = currentController ?: continue
-            // isPlaying 是采样开始时的状态,瞬间可能刚切入 BUFFERING:采样前再核对。
-            if (c.playbackState != Player.STATE_READY || !c.playWhenReady) continue
+            if (!c.playWhenReady) continue
+            if (c.playbackState == Player.STATE_IDLE || c.playbackState == Player.STATE_ENDED) continue
             val estimateKbps = PlaybackBandwidth.estimateKbps()
-            if (estimateKbps > 0) {
-                currentOnBandwidthSample(
-                    estimateKbps,
-                    (c.bufferedPosition - c.currentPosition).coerceAtLeast(0L),
-                )
-            }
+            if (estimateKbps <= 0) continue
+            val canSwitch = c.playbackState == Player.STATE_READY && c.playWhenReady
+            currentOnBandwidthSample(
+                estimateKbps,
+                (c.bufferedPosition - c.currentPosition).coerceAtLeast(0L),
+                canSwitch,
+            )
         }
     }
 
