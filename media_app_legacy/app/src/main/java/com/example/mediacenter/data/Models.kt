@@ -123,6 +123,9 @@ data class PlaybackOption(
     val mimeType: String? = null,
     val headers: Map<String, String> = emptyMap(),
     val qn: Int = 0,
+    // 该档播放需要的总码率(Kbit/s,服务端 youtube resolve 下发;B 站等未提供时为 0)。
+    // 0 表示「码率未知」,自适应起播/升档会跳过该档,不据此猜测。
+    val bitrateKbps: Int = 0,
 )
 
 // PlaybackPages 记录视频的多P信息:当前播放第几页、总共几页、所有分页的 cid 和时长。

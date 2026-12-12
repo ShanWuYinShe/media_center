@@ -14,6 +14,7 @@ import com.example.mediacenter.ui.config.PlaybackStabilityResetMs
 
 internal fun MainActivity.releasePlayer() {
         cancelPlaybackStabilityReset()
+        cancelBandwidthSampling()
         // 释放播放器前保存播放位置，所有非零进度都保存。
         val pos = player?.currentPosition ?: 0L
         player?.release()
@@ -171,3 +172,39 @@ internal fun MainActivity.cancelPlaybackStabilityReset() {
         playbackStabilityRunnable?.let { root.removeCallbacks(it) }
         playbackStabilityRunnable = null
     }
+
+    // 播放中周期性采样 ExoPlayer 的带宽估计,喂给 ViewModel 做自适应升/降档。
+    // 只在 READY 且 playWhenReady 时采样:缓冲/暂停期间的估计没有参考价值。
+    // 缓冲深度一并带上——切档要重建播放器,浅缓冲时切会看到转圈。
+    internal fun MainActivity.scheduleBandwidthSampling() {
+        cancelBandwidthSampling()
+        val runnable = object : Runnable {
+            override fun run() {
+                val activePlayer = player
+                if (activePlayer == null) {
+                    bandwidthSamplingRunnable = null
+                    return
+                }
+                val ready = activePlayer.playbackState == Player.STATE_READY && activePlayer.playWhenReady
+                if (!ready) {
+                    bandwidthSamplingRunnable = null
+                    return
+                }
+                val estimateKbps = activePlayer.bandwidthMeter.bitrateEstimate / 1000
+                val bufferedMs = (activePlayer.bufferedPosition - activePlayer.currentPosition).coerceAtLeast(0L)
+                if (estimateKbps > 0) {
+                    viewModel.onBandwidthSample(estimateKbps, bufferedMs)
+                }
+                root.postDelayed(this, BandwidthSampleIntervalMs)
+            }
+        }
+        bandwidthSamplingRunnable = runnable
+        root.postDelayed(runnable, BandwidthSampleIntervalMs)
+    }
+
+    internal fun MainActivity.cancelBandwidthSampling() {
+        bandwidthSamplingRunnable?.let { root.removeCallbacks(it) }
+        bandwidthSamplingRunnable = null
+    }
+// 带宽采样间隔:8s 一次,既够快跟上链路变化,也不会太密而误判(切档本身有 20s 冷却)。
+private const val BandwidthSampleIntervalMs = 8_000L

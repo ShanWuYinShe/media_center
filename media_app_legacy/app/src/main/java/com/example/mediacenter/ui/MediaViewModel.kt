@@ -6,6 +6,8 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
 import com.example.mediacenter.data.ApiException
+import com.example.mediacenter.data.BandwidthHistoryCore
+import com.example.mediacenter.data.BandwidthStore
 import com.example.mediacenter.data.ContentCategory
 import com.example.mediacenter.data.HomeSnapshot
 import com.example.mediacenter.data.MediaRepositoryApi
@@ -122,6 +124,14 @@ internal inline fun <T> runCatchingCancellable(block: () -> T): Result<T> {
 // 超过后不再自动重试,转为向用户展示错误并退回详情页,避免死循环。
 private const val MaxPlaybackRecoveryAttempts = 3
 
+// 起播自适应的档位上限:沿用「不超过 720P」的既有约定,避免一上来就 4K 压链路;
+// 播放中带宽足够时仍可自动升到更高档(见 onBandwidthSample)。
+private const val AdaptiveInitialMaxQn = 720
+// 自动升降档的最小间隔:一次切档要重建播放器,过密会让人感觉一直在抖。
+private const val AutoSwitchCooldownMs = 20_000L
+// 升档前要求的最小缓冲:低于这个值时切档转圈最容易被看到。
+private const val AutoSwitchMinBufferedMs = 4_000L
+
 // 自动恢复的退避步长:第 n 次重试前等待 n * 该值,给 asset 代理回源(懒解析上游)
 // warmup 时间。3 次重试合计约 1.5s + 3s + 4.5s = 9s,避免对仍在预热的网关连发请求。
 private const val PlaybackRecoveryBackoffStepMs = 1_500L
@@ -132,7 +142,16 @@ private const val PlaybackRecoveryBackoffStepMs = 1_500L
 // 复位,使 [MaxPlaybackRecoveryAttempts] 上限永远失效,陷入“刷新地址→重建播放器”的
 // 无限恢复循环,持续吃内存/CPU/网络直至进程被杀、重启回首页。
 
-class MediaViewModel(private val repository: MediaRepositoryApi) : ViewModel() {
+class MediaViewModel(
+    private val repository: MediaRepositoryApi,
+    appContext: android.content.Context? = null,
+) : ViewModel() {
+    // 带宽估计跨会话记忆:起播时还没有实时带宽,用上次播放的估计选初始档位。
+    private val bandwidthStore = appContext?.let { BandwidthStore(it.applicationContext) }
+    private var estimateKbps: Long = bandwidthStore?.load() ?: 0L
+    // 用户手动选过清晰度后,本次播放不再自动升/降档(避免和用户抢)。
+    private var autoQualitySuspended = false
+    private var lastAutoSwitchAtMs = 0L
     private val mutableState = MutableStateFlow(MediaUiState(currentProvider = repository.currentProvider))
     val state: StateFlow<MediaUiState> = mutableState
 
@@ -1141,6 +1160,8 @@ class MediaViewModel(private val repository: MediaRepositoryApi) : ViewModel() {
     }
 
     fun openDetails(video: VideoSummary, autoPlay: Boolean = false, page: Int = 0) {
+        // 新视频重开自动调档:上一个视频里用户手动选档的「暂停自动」不跨视频生效。
+        autoQualitySuspended = false
         detailsJob?.cancel()
         detailsJob = viewModelScope.launch {
             // 切换视频时清掉上一个视频的选集/清晰度,否则解析完成前详情页会
@@ -1192,9 +1213,11 @@ class MediaViewModel(private val repository: MediaRepositoryApi) : ViewModel() {
             refreshResumeInfo()
             runCatchingCancellable { repository.playbackOptions(details) }
                 .onSuccess { result ->
-                    currentPlaybackQn = result.options.firstOrNull()?.qn ?: 0
+                    // 起播自适应:按上次会话的带宽估计把「能播的最高档」提到首位。
+                    val adaptedOptions = adoptAdaptiveInitial(repository.currentProvider, result.options)
+                    currentPlaybackQn = adaptedOptions.firstOrNull()?.qn ?: 0
                     // 详情页解析成功也补一次首段预热(可见列表预取可能已淘汰该条)。
-                    result.options.firstOrNull()?.let { option ->
+                    adaptedOptions.firstOrNull()?.let { option ->
                         MediaCenterApp.instance?.let { context ->
                             LegacyPlaybackMediaCache.prefetchInitialBytes(
                                 context,
@@ -1207,7 +1230,7 @@ class MediaViewModel(private val repository: MediaRepositoryApi) : ViewModel() {
                     mutableState.update { state ->
                         if (state.selected?.id != details.id) return@update state
                         state.copy(loading = false,
-                                   selected = state.selected.copy(playbackOptions = result.options),
+                                   selected = state.selected.copy(playbackOptions = adaptedOptions),
                                    currentPages = result.pages,
                                    availableQualities = result.availableQualities)
                     }
@@ -1430,6 +1453,55 @@ class MediaViewModel(private val repository: MediaRepositoryApi) : ViewModel() {
     }
 
     /**
+     * 起播档位自适应:按上次会话的带宽估计,把「最可能顺利起播」的档位提到首位。
+     * 只对带码率信息的 provider(目前是 YouTube)生效;没有估计/没有码率时原样返回。
+     */
+    private fun adoptAdaptiveInitial(provider: String, options: List<PlaybackOption>): List<PlaybackOption> {
+        if (provider != "youtube" || options.size < 2 || estimateKbps <= 0) return options
+        val preferred = AdaptiveQuality.initialOption(options, estimateKbps, AdaptiveInitialMaxQn) ?: return options
+        if (options.firstOrNull()?.id == preferred.id) return options
+        AppLog.i(
+            "Playback",
+            "adaptive initial qn=${preferred.qn} (bitrate=${preferred.bitrateKbps}kbps estimate=${estimateKbps}kbps)",
+        )
+        return listOf(preferred) + options.filter { it.id != preferred.id }
+    }
+
+    /**
+     * 播放中的带宽采样(由 UI 层在 READY 且顺畅播放时每若干秒调用一次)。
+     *
+     * 决策:带宽足够升一档就升(逐档、带余量、带冷却),明显不足则降一档;
+     * 缓冲很浅时不动作——切档要重建播放器,浅缓冲下用户能看到转圈。
+     */
+    fun onBandwidthSample(sampleKbps: Long, bufferedMs: Long) {
+        if (sampleKbps <= 0) return
+        estimateKbps = BandwidthHistoryCore.nextEstimate(estimateKbps, sampleKbps)
+        bandwidthStore?.record(sampleKbps)
+        if (autoQualitySuspended) return
+        val state = mutableState.value
+        val current = state.playing ?: return
+        val selected = state.selected ?: return
+        if (selected.playbackOptions.size < 2 || current.bitrateKbps <= 0) return
+        val now = android.os.SystemClock.elapsedRealtime()
+        if (now - lastAutoSwitchAtMs < AutoSwitchCooldownMs) return
+        val target = AdaptiveQuality.upgradeTarget(selected.playbackOptions, current.qn, estimateKbps)
+            ?: AdaptiveQuality.lowerOption(selected.playbackOptions, current.qn)
+                ?.takeIf { AdaptiveQuality.shouldDowngrade(current, estimateKbps) }
+        if (target == null) return
+        // 升档需要一定缓冲垫底(降档同理):缓冲不足时等到下一个采样点再看。
+        val bufferedEnough = bufferedMs >= AutoSwitchMinBufferedMs
+        val upgrading = target.qn > current.qn
+        if (upgrading && !bufferedEnough) return
+        lastAutoSwitchAtMs = now
+        AppLog.i(
+            "Playback",
+            "auto quality switch qn ${current.qn} -> ${target.qn} " +
+                "(estimate=${estimateKbps}kbps buffered=${bufferedMs}ms)",
+        )
+        switchQuality(selected, target, state.playingVideo)
+    }
+
+    /**
      * 播放页清晰度切换入口(清晰度弹窗回调):按目标 qn 重新解析 playurl 并续播。
      * 与播放中恢复流程共用 [switchQuality];目标 qn 与当前一致或非法时忽略。
      */
@@ -1437,6 +1509,8 @@ class MediaViewModel(private val repository: MediaRepositoryApi) : ViewModel() {
         val state = mutableState.value
         val selected = state.selected ?: return
         val current = state.playing ?: return
+        // 用户明确选了档位:本次播放不再自动升/降档,避免刚选完就被改回去。
+        autoQualitySuspended = true
         if (qn <= 0 || qn == current.qn) return
         // 合成目标 qn 的占位 option:switchQuality 只取 qn 重新解析,
         // 解析结果里按 id/label 匹配不到时取新结果唯一选项(见 switchQuality)。
@@ -2199,9 +2273,10 @@ private val SEARCH_AUTO_RETRY_BACKOFF_MS = longArrayOf(2_000L, 4_000L)
 
 class MediaViewModelFactory(
     private val repository: MediaRepositoryApi,
+    private val appContext: android.content.Context? = null,
 ) : ViewModelProvider.Factory {
     @Suppress("UNCHECKED_CAST")
     override fun <T : ViewModel> create(modelClass: Class<T>): T {
-        return MediaViewModel(repository) as T
+        return MediaViewModel(repository, appContext) as T
     }
 }

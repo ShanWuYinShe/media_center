@@ -81,6 +81,8 @@ class MainActivity : ComponentActivity() {
                 prefs = getSharedPreferences("media_prefs", Context.MODE_PRIVATE),
                 context = applicationContext,
             ),
+            // 播放带宽估计要跨会话记忆(起播时选初始档位),这里把应用上下文交给 ViewModel。
+            applicationContext,
         )
     }
 
@@ -170,6 +172,8 @@ class MainActivity : ComponentActivity() {
     // “播放已稳定”计时器:STATE_READY 后延迟触发;只有同一地址连续顺畅播放超过窗口
     // 才把 ViewModel 的恢复额度清零,防止“就绪即失败”的流陷入无限恢复循环。
     internal var playbackStabilityRunnable: Runnable? = null
+    // 播放中周期性带宽采样(自适应升/降档),见 PlayerManager.scheduleBandwidthSampling。
+    internal var bandwidthSamplingRunnable: Runnable? = null
     internal val pendingTextUpdates = WeakHashMap<TextView, String>()
     // 系统诊断弹窗触发:焦点已在最左分类时连续按左键的次数,达 5 次触发弹窗。
     internal var leftEdgePressCount = 0
