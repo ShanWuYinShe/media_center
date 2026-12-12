@@ -239,10 +239,13 @@ internal fun MainActivity.renderPlayer(state: MediaUiState) {
                             Player.STATE_READY -> {
                                 AppLog.i("Player", "stream ${stream.id} READY")
                                 schedulePlaybackStabilityReset(stream.id)
+                                // 就绪后开始采样带宽,供自适应升档使用(缓冲/暂停会自动停)。
+                                scheduleBandwidthSampling()
                             }
                             Player.STATE_ENDED -> {
                                 AppLog.i("Player", "stream ${stream.id} ENDED -> playNext")
                                 cancelPlaybackStabilityReset()
+                                cancelBandwidthSampling()
                                 // 本集播放完成:只清**当前页**的断点,下次进入不再从片尾续播。
                                 // 多P视频按 videoId 整体移除会把其它分页尚未看完的断点一并清掉;
                                 // PlaybackPositionStore.remove 对传入的 "videoId#pN" key 只精确匹配该页
@@ -258,8 +261,12 @@ internal fun MainActivity.renderPlayer(state: MediaUiState) {
                             Player.STATE_BUFFERING -> {
                                 AppLog.d("Player", "stream ${stream.id} BUFFERING")
                                 cancelPlaybackStabilityReset()
+                                cancelBandwidthSampling()
                             }
-                            else -> cancelPlaybackStabilityReset()
+                            else -> {
+                                cancelPlaybackStabilityReset()
+                                cancelBandwidthSampling()
+                            }
                         }
                     }
 
@@ -272,6 +279,7 @@ internal fun MainActivity.renderPlayer(state: MediaUiState) {
                             error,
                         )
                         cancelPlaybackStabilityReset()
+                        cancelBandwidthSampling()
                         viewModel.playbackFailed(
                             playbackErrorMessage(error),
                             recoverable = recoverable,
