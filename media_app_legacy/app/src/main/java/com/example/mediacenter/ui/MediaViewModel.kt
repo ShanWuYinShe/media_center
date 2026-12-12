@@ -1484,10 +1484,15 @@ class MediaViewModel(
      * 决策:带宽足够升一档就升(逐档、带余量、带冷却),明显不足则降一档;
      * 缓冲很浅时不动作——切档要重建播放器,浅缓冲下用户能看到转圈。
      */
-    fun onBandwidthSample(sampleKbps: Long, bufferedMs: Long) {
+    /**
+     * @param canSwitch 当前是否 READY 且 playWhenReady。弱网大部分时间在缓冲,采样必须
+     *   照常进行(否则估计永远建不起来、起播自适应永远不触发),但调档只允许在顺畅播放时做。
+     */
+    fun onBandwidthSample(sampleKbps: Long, bufferedMs: Long, canSwitch: Boolean) {
         if (sampleKbps <= 0) return
         estimateKbps = BandwidthHistoryCore.nextEstimate(estimateKbps, sampleKbps)
         bandwidthStore?.record(sampleKbps)
+        if (!canSwitch) return
         if (autoQualitySuspended) return
         val state = mutableState.value
         val current = state.playing ?: return

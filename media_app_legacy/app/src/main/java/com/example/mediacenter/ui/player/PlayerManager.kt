@@ -188,13 +188,19 @@ internal fun MainActivity.cancelPlaybackStabilityReset() {
                 // 只要还在播放器里就继续采样:慢链路下大部分时间处于 BUFFERING,
                 // 一旦在缓冲时停掉采样,带宽估计永远建不起来(实测问题)。
                 // 是否把样本交给 ViewModel 做调档,由 READY + playWhenReady 决定。
-                val ready = activePlayer.playbackState == Player.STATE_READY && activePlayer.playWhenReady
-                if (ready) {
+                // 只要用户在看(playWhenReady 且未结束/未空闲)就采样:弱网大部分时间在
+                // BUFFERING,只在 READY 采样会让带宽估计永远是 0,起播自适应永远不触发。
+                val state = activePlayer.playbackState
+                val watching = activePlayer.playWhenReady &&
+                    state != Player.STATE_IDLE &&
+                    state != Player.STATE_ENDED
+                if (watching) {
                     // ExoPlayer 2.x 接口不暴露带宽计:读 Builder 里注入的那个实例。
                     val estimateKbps = playbackBandwidthMeter.bitrateEstimate / 1000
                     val bufferedMs = (activePlayer.bufferedPosition - activePlayer.currentPosition).coerceAtLeast(0L)
+                    val ready = state == Player.STATE_READY && activePlayer.playWhenReady
                     if (estimateKbps > 0) {
-                        viewModel.onBandwidthSample(estimateKbps, bufferedMs)
+                        viewModel.onBandwidthSample(estimateKbps, bufferedMs, canSwitch = ready)
                     }
                 }
                 root.postDelayed(this, BandwidthSampleIntervalMs)
