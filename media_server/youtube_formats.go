@@ -45,6 +45,10 @@ type PlaybackOptionResponse struct {
 	MimeType      string            `json:"mimeType,omitempty"`
 	Headers       map[string]string `json:"headers"`
 	QN            int               `json:"qn"`
+	// BitrateKbps 是该档播放需要的总码率(video tbr + 独立音轨 abr,单位 Kbit/s)。
+	// 客户端做自适应起播/升档时按「可用带宽 ≥ 码率 × 余量」判断档位是否可播;
+	// 老客户端忽略该字段,行为不变。未知时为 0(客户端按不可评估处理)。
+	BitrateKbps int `json:"bitrateKbps,omitempty"`
 }
 
 // QualityOptionResponse 与 App 端 QualityOption 对应(qn 直接用视频高度,如 1080)。
@@ -241,6 +245,7 @@ func buildYouTubePlayback(info ytdlpInfo) PlaybackResultResponse {
 			MimeType:      streamMimeType(f),
 			Headers:       map[string]string{},
 			QN:            h,
+			BitrateKbps:   optionBitrateKbps(f, c.audio),
 		})
 		qualities = append(qualities, QualityOptionResponse{QN: h, Label: label})
 	}
@@ -249,6 +254,26 @@ func buildYouTubePlayback(info ytdlpInfo) PlaybackResultResponse {
 		duration = int64(info.Duration)
 	}
 	return PlaybackResultResponse{Options: options, AvailableQualities: qualities, DurationSeconds: duration}
+}
+
+// optionBitrateKbps 计算该档播放需要的总码率:Kbit/s,四舍五入到整数。
+// 合流档用 tbr 即可;分离音轨时 tbr 只覆盖视频,需加上音轨 abr(缺省回退 tbr)。
+// 两个字段都缺失时返回 0,客户端据此视为「不可评估」而不做自适应判断。
+func optionBitrateKbps(video ytdlpFormat, audio *ytdlpFormat) int {
+	total := video.Tbr
+	if total <= 0 {
+		return 0
+	}
+	if audio != nil {
+		audioKbps := audio.Abr
+		if audioKbps <= 0 {
+			audioKbps = audio.Tbr
+		}
+		if audioKbps > 0 {
+			total += audioKbps
+		}
+	}
+	return int(total + 0.5)
 }
 
 // canonicalHeight 把 YouTube 的非标准编码高度(如 1078/1438)映射到商用
