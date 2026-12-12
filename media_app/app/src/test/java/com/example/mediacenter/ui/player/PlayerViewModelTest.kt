@@ -93,6 +93,20 @@ class PlayerViewModelTest {
         )
     }
 
+    /** 带码率的多档结果(YouTube 风格,码率取常见值:2160≈16000、1080≈4500、720≈2600、480≈1300、360≈800)。 */
+    private fun multiQualityPlaybackWithBitrates(): PlaybackResult {
+        val bitrates = linkedMapOf(2160 to 16_000, 1080 to 4_500, 720 to 2_600, 480 to 1_300, 360 to 800)
+        return PlaybackResult(
+            options = bitrates.map { (qn, kbps) ->
+                PlaybackOption(
+                    id = "q$qn", kind = "vod", label = "${qn}P", url = "https://x/$qn", qn = qn,
+                    bitrateKbps = kbps,
+                )
+            },
+            availableQualities = bitrates.keys.map { QualityOption(qn = it, label = "${it}P") },
+        )
+    }
+
     private fun collection(vararg ids: String): VideoCollectionResponse = VideoCollectionResponse(
         collection = VideoCollectionInfo(id = "season", title = "合集", total = ids.size),
         currentIndex = 0,
@@ -235,5 +249,151 @@ class PlayerViewModelTest {
         // 手动选档:首解析就按 1080P 请求,不再被自动选档上限(720)收敛。
         assertEquals(listOf(1080), repo.resolvedQns)
         assertEquals(1080, vm.uiState.value.playbackResult?.options?.firstOrNull()?.qn)
+    }
+
+    @Test
+    fun `起播自适应按上次估计选档且不越自动上限`() = runTest {
+        val slowRepo = FakeRepository(multiQualityPlaybackWithBitrates())
+        val slowVm = PlayerViewModel(
+            "A", repository = slowRepo, maxInitialQualityQn = 720,
+            initialBandwidthEstimateKbps = 3_000,
+        )
+        advanceUntilIdle()
+
+        // 3Mbps:720P 需要 3380 不够,起播 480P;全部档位保留供菜单切换。
+        assertEquals(480, slowVm.uiState.value.playbackResult?.options?.firstOrNull()?.qn)
+        assertEquals(
+            setOf(2160, 1080, 720, 480, 360),
+            slowVm.uiState.value.playbackResult?.options?.mapNotNull { it.qn }?.toSet(),
+        )
+
+        val fastRepo = FakeRepository(multiQualityPlaybackWithBitrates())
+        val fastVm = PlayerViewModel(
+            "B", repository = fastRepo, maxInitialQualityQn = 720,
+            initialBandwidthEstimateKbps = 10_000,
+        )
+        advanceUntilIdle()
+
+        // 10Mbps 足够但不越自动选档上限:720P 起播(不直接 1080P)。
+        assertEquals(720, fastVm.uiState.value.playbackResult?.options?.firstOrNull()?.qn)
+    }
+
+    @Test
+    fun `自动升档逐档且受冷却与缓冲门槛约束`() = runTest {
+        var nowMs = 100_000L
+        val repo = FakeRepository(multiQualityPlaybackWithBitrates())
+        val vm = PlayerViewModel(
+            "A", repository = repo, maxInitialQualityQn = 720,
+            initialBandwidthEstimateKbps = 3_000,
+            elapsedRealtimeMs = { nowMs },
+        )
+        advanceUntilIdle()
+        assertEquals(480, vm.uiState.value.playbackResult?.options?.firstOrNull()?.qn)
+
+        // 缓冲不足 4s:不升档(浅缓冲下切档转圈最容易被看到)。
+        vm.onBandwidthSample(sampleKbps = 20_000, bufferedMs = 1_000)
+        assertEquals(480, vm.uiState.value.playbackResult?.options?.firstOrNull()?.qn)
+
+        // 缓冲足够:逐档升到 720P(不一步到顶)。
+        vm.onBandwidthSample(sampleKbps = 20_000, bufferedMs = 10_000)
+        assertEquals(720, vm.uiState.value.playbackResult?.options?.firstOrNull()?.qn)
+
+        // 冷却内(20s)不再动作:保持 720P,不会立刻继续升到 1080P。
+        vm.onBandwidthSample(sampleKbps = 20_000, bufferedMs = 10_000)
+        assertEquals(720, vm.uiState.value.playbackResult?.options?.firstOrNull()?.qn)
+
+        // 冷却过后再次采样:再升一档到 1080P;全程本地换源,不重新解析。
+        nowMs += 21_000
+        vm.onBandwidthSample(sampleKbps = 20_000, bufferedMs = 10_000)
+        assertEquals(1080, vm.uiState.value.playbackResult?.options?.firstOrNull()?.qn)
+        assertEquals(listOf("A"), repo.resolvedIds)
+    }
+
+    @Test
+    fun `手动选档后暂停自动升降档`() = runTest {
+        var nowMs = 100_000L
+        val repo = FakeRepository(multiQualityPlaybackWithBitrates())
+        val vm = PlayerViewModel(
+            "A", repository = repo, maxInitialQualityQn = 720,
+            initialBandwidthEstimateKbps = 3_000,
+            elapsedRealtimeMs = { nowMs },
+        )
+        advanceUntilIdle()
+        assertEquals(480, vm.uiState.value.playbackResult?.options?.firstOrNull()?.qn)
+
+        // 手动选 720P(本地换源)。
+        vm.selectQuality(720)
+        assertEquals(720, vm.uiState.value.playbackResult?.options?.firstOrNull()?.qn)
+
+        // 之后即使带宽充足且缓冲足够,也不再自动改档。
+        nowMs += 30_000
+        vm.onBandwidthSample(sampleKbps = 20_000, bufferedMs = 10_000)
+        advanceUntilIdle()
+        assertEquals(720, vm.uiState.value.playbackResult?.options?.firstOrNull()?.qn)
+    }
+
+    @Test
+    fun `详情页手动选档带入后不自动调档`() = runTest {
+        val repo = FakeRepository(multiQualityPlaybackWithBitrates())
+        val vm = PlayerViewModel(
+            "A", repository = repo, maxInitialQualityQn = 720,
+            initialQualityQn = 720,
+            initialBandwidthEstimateKbps = 3_000,
+            elapsedRealtimeMs = { 100_000L },
+        )
+        advanceUntilIdle()
+
+        // 手动档优先,不被慢网估计改成 480P;采样充足也不自动升到 1080P。
+        assertEquals(720, vm.uiState.value.playbackResult?.options?.firstOrNull()?.qn)
+        vm.onBandwidthSample(sampleKbps = 20_000, bufferedMs = 10_000)
+        assertEquals(720, vm.uiState.value.playbackResult?.options?.firstOrNull()?.qn)
+    }
+
+    @Test
+    fun `播放失败降档后仍可自动升档`() = runTest {
+        var nowMs = 100_000L
+        val repo = FakeRepository(multiQualityPlaybackWithBitrates())
+        val vm = PlayerViewModel(
+            "A", repository = repo, maxInitialQualityQn = 720,
+            initialBandwidthEstimateKbps = 10_000,
+            elapsedRealtimeMs = { nowMs },
+        )
+        advanceUntilIdle()
+        assertEquals(720, vm.uiState.value.playbackResult?.options?.firstOrNull()?.qn)
+
+        assertTrue(vm.fallbackToLowerQuality())
+        advanceUntilIdle()
+
+        // 系统降档一档到 480P 且强制重新解析(与原有失败恢复行为一致)。
+        assertEquals(480, vm.uiState.value.playbackResult?.options?.firstOrNull()?.qn)
+        assertEquals(listOf(null, 480), repo.resolvedQns)
+
+        // 系统降档不算手动选档:冷却过后带宽充足仍能自动升回 720P。
+        nowMs += 21_000
+        vm.onBandwidthSample(sampleKbps = 20_000, bufferedMs = 10_000)
+        assertEquals(720, vm.uiState.value.playbackResult?.options?.firstOrNull()?.qn)
+    }
+
+    @Test
+    fun `带宽持续不足时自动降一档`() = runTest {
+        var nowMs = 100_000L
+        val repo = FakeRepository(multiQualityPlaybackWithBitrates())
+        val vm = PlayerViewModel(
+            "A", repository = repo,
+            initialBandwidthEstimateKbps = 10_000,
+            elapsedRealtimeMs = { nowMs },
+        )
+        advanceUntilIdle()
+
+        // 无自动选档上限时,10Mbps 起播 1080P(2160 需要 20800 不够)。
+        assertEquals(1080, vm.uiState.value.playbackResult?.options?.firstOrNull()?.qn)
+
+        // 样本 1000 连续喂入把 EMA 拉低:10000 → 6400 → 4240 → 2944;
+        // 1080P 的降档阈值是码率的 85%(3825),第三次采样后跌破 → 自动降到 720P。
+        repeat(3) {
+            nowMs += 21_000
+            vm.onBandwidthSample(sampleKbps = 1_000, bufferedMs = 10_000)
+        }
+        assertEquals(720, vm.uiState.value.playbackResult?.options?.firstOrNull()?.qn)
     }
 }

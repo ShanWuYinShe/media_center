@@ -75,6 +75,7 @@ import com.example.mediacenter.log.AppLog
 import com.example.mediacenter.data.PlaybackResult
 import com.example.mediacenter.data.WatchHistory
 import com.example.mediacenter.data.playbackStorageKey
+import com.example.mediacenter.player.PlaybackBandwidth
 import com.example.mediacenter.player.PlaybackMediaCache
 import com.example.mediacenter.player.PlaybackMediaSourceFactory
 import com.example.mediacenter.player.PlaybackServiceKeepAlive
@@ -104,6 +105,8 @@ internal fun PlayerContent(
     // 但必须给用户"正在切换"的明确反馈,否则会以为遥控器失灵。
     isLoading: Boolean,
     onSelectQuality: (Int) -> Unit,
+    // 自适应清晰度采样回调(带宽估计 Kbit/s,缓冲深度 ms),由顺畅播放采样循环驱动。
+    onBandwidthSample: (Long, Long) -> Unit,
     onSelectPage: (Int) -> Unit,
     onRetryResolve: () -> Unit,
     // 连续播放失败时尝试降一档清晰度,返回是否已切换(见 PlayerViewModel)。
@@ -174,6 +177,7 @@ internal fun PlayerContent(
     val currentHasAutoNext by rememberUpdatedState(hasAutoNext)
     val currentOnAutoNext by rememberUpdatedState(onAutoNext)
     val currentOnQualityFallback by rememberUpdatedState(onQualityFallback)
+    val currentOnBandwidthSample by rememberUpdatedState(onBandwidthSample)
     // READY 回调里的断点读取(SP + JSON 解码)经它移到 IO 线程执行
     val scope = rememberCoroutineScope()
     // 起播耗时埋点(阶段4 优化依据):从进入播放页/切换流到首帧渲染。
@@ -336,6 +340,28 @@ internal fun PlayerContent(
         recoveryStartedAtMs = 0L
         recoveryNotice = null
     }
+    // 自适应清晰度采样:播放顺畅(isPlaying 即 READY + playWhenReady 且已出画)时
+    // 每 8s 把带宽估计与缓冲深度交给 ViewModel 决策升/降档。带宽估计经
+    // PlaybackBandwidth 同进程桥读取(MediaController 没有 bandwidthMeter)。
+    // BUFFERING/ENDED/暂停/出错都会让 isPlaying 变 false,effect 自动取消即停采样;
+    // 页面退出时协程取消,不泄漏。
+    LaunchedEffect(controller, isPlaying) {
+        if (!isPlaying) return@LaunchedEffect
+        while (true) {
+            delay(BANDWIDTH_SAMPLE_INTERVAL_MS)
+            val c = currentController ?: continue
+            // isPlaying 是采样开始时的状态,瞬间可能刚切入 BUFFERING:采样前再核对。
+            if (c.playbackState != Player.STATE_READY || !c.playWhenReady) continue
+            val estimateKbps = PlaybackBandwidth.estimateKbps()
+            if (estimateKbps > 0) {
+                currentOnBandwidthSample(
+                    estimateKbps,
+                    (c.bufferedPosition - c.currentPosition).coerceAtLeast(0L),
+                )
+            }
+        }
+    }
+
     // 合集队列是并行网络请求,极短视频可能在队列到达前就播完:队列晚到时
     // 如果播放器已处于 ENDED,补触发一次(否则用户停在最后一帧没有下一步)。
     LaunchedEffect(hasAutoNext, controller) {
@@ -1160,3 +1186,6 @@ private const val AUTO_RECOVERY_BUDGET_MS = 90_000L
 
 /** 暂停后仍刷新进度条的窗口(最后交互起算):覆盖遥控器 seek 的即时反馈,之后停止轮询。 */
 private const val PAUSED_REFRESH_WINDOW_MS = 3_000L
+
+/** 带宽采样间隔:8s 一次,既够快跟上链路变化,也不会太密而误判(切档本身有 20s 冷却)。 */
+private const val BANDWIDTH_SAMPLE_INTERVAL_MS = 8_000L
