@@ -190,7 +190,8 @@ internal fun MainActivity.cancelPlaybackStabilityReset() {
                     bandwidthSamplingRunnable = null
                     return
                 }
-                val estimateKbps = activePlayer.bandwidthMeter.bitrateEstimate / 1000
+                // ExoPlayer 2.x 接口不暴露带宽计:读 Builder 里注入的那个实例。
+                val estimateKbps = playbackBandwidthMeter.bitrateEstimate / 1000
                 val bufferedMs = (activePlayer.bufferedPosition - activePlayer.currentPosition).coerceAtLeast(0L)
                 if (estimateKbps > 0) {
                     viewModel.onBandwidthSample(estimateKbps, bufferedMs)
