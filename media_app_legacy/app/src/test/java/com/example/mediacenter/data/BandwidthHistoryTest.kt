@@ -19,7 +19,9 @@ class BandwidthHistoryTest {
 
     @Test
     fun ignoresUnusableSamples() {
-        assertEquals(0L, BandwidthHistoryCore.nextEstimate(previousKbps = 0, sampleKbps = 50))
+        // 下限 50Kbit/s:低于它的样本(暂停/空转时的估计)丢弃;边界值本身可用。
+        assertEquals(0L, BandwidthHistoryCore.nextEstimate(previousKbps = 0, sampleKbps = 10))
         assertEquals(3_000L, BandwidthHistoryCore.nextEstimate(previousKbps = 3_000, sampleKbps = 10))
+        assertEquals(50L, BandwidthHistoryCore.nextEstimate(previousKbps = 0, sampleKbps = 50))
     }
 }
