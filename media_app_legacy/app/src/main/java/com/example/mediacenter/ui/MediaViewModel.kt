@@ -1183,12 +1183,15 @@ class MediaViewModel(
             // 只认未过期条目(5 分钟 TTL):过期直链签名多已失效,按未命中重新解析。
             val cached = freshCachedPlayback(video.id)
             if (cached != null) {
+                // 缓存命中同样要走起播自适应:预取缓存里存的是服务端原始顺序(最高档在前),
+                // 只在新解析路径做自适应会让「进过的视频」永远按最高档起播。
+                val cachedOptions = adoptAdaptiveInitial(repository.currentProvider, cached.options)
                 // 缓存命中必须同时回填当前 qn 与可用清晰度:否则 play() 发现
                 // stream.qn != currentPlaybackQn(0) 会再解析一次(多等 1~10s),
                 // 详情页清晰度 chips 也会缺失。
-                currentPlaybackQn = cached.options.firstOrNull()?.qn ?: 0
+                currentPlaybackQn = cachedOptions.firstOrNull()?.qn ?: 0
                 mutableState.update {
-                    it.copy(selected = details.copy(playbackOptions = cached.options), loading = false,
+                    it.copy(selected = details.copy(playbackOptions = cachedOptions), loading = false,
                             currentPages = cached.pages,
                             availableQualities = cached.availableQualities)
                 }
@@ -1200,7 +1203,7 @@ class MediaViewModel(
                     } else if (p != null && p.currentPage != 0 && page == 0) {
                         selectPage(0)
                     } else {
-                        cached.options.firstOrNull()?.let { play(it) }
+                        cachedOptions.firstOrNull()?.let { play(it) }
                     }
                 }
                 return@launch
@@ -1312,7 +1315,9 @@ class MediaViewModel(
             mutableState.update { it.copy(loading = true, error = null, recoveringPlayback = false, switchingQuality = false) }
             runCatchingCancellable { repository.playbackOptions(selected) }
                 .onSuccess { result ->
-                    val options = result.options
+                    // 详情缓存已过期、播放时重新解析的路径同样要自适应:匹配不到目标档时
+                    // 用「按带宽选出的档」而不是列表首档(最高档)。
+                    val options = adoptAdaptiveInitial(repository.currentProvider, result.options)
                     val freshStream = options.firstOrNull { it.id == stream.id }
                         ?: options.firstOrNull { it.label == stream.label }
                         ?: options.firstOrNull()
@@ -1458,12 +1463,18 @@ class MediaViewModel(
      */
     private fun adoptAdaptiveInitial(provider: String, options: List<PlaybackOption>): List<PlaybackOption> {
         if (provider != "youtube" || options.size < 2 || estimateKbps <= 0) return options
-        val preferred = AdaptiveQuality.initialOption(options, estimateKbps, AdaptiveInitialMaxQn) ?: return options
-        if (options.firstOrNull()?.id == preferred.id) return options
+        val preferred = AdaptiveQuality.initialOption(options, estimateKbps, AdaptiveInitialMaxQn)
+        if (preferred == null) {
+            // 没有可评估码率的档位(如 B 站)或带宽估计不足时保持原逻辑;打一行便于排查
+            // 「为什么没自适应」:estimate=0 表示还没积累到有效样本。
+            AppLog.d("Playback", "adaptive initial skipped (estimate=${estimateKbps}kbps, no-bitrate)")
+            return options
+        }
         AppLog.i(
             "Playback",
             "adaptive initial qn=${preferred.qn} (bitrate=${preferred.bitrateKbps}kbps estimate=${estimateKbps}kbps)",
         )
+        if (options.firstOrNull()?.id == preferred.id) return options
         return listOf(preferred) + options.filter { it.id != preferred.id }
     }
 
