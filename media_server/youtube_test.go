@@ -523,3 +523,56 @@ func TestYouTubeRoutesAreProviderScoped(t *testing.T) {
 		t.Fatalf("bilibili resolve should 404, got %d", rec.Code)
 	}
 }
+
+// ---- optionBitrateKbps ----
+
+// 自适应起播/升档依赖「这一档播放需要多少带宽」:合流档取 tbr;
+// 分离音轨(tbr 只算视频)必须加上音轨 abr,否则客户端会按视频码率低估需求。
+func TestOptionBitrateKbps(t *testing.T) {
+	muxed := ytdlpFormat{FormatID: "22", Tbr: 2500}
+	if got := optionBitrateKbps(muxed, nil); got != 2500 {
+		t.Fatalf("muxed bitrate = %d, want 2500", got)
+	}
+
+	video := ytdlpFormat{FormatID: "137", Tbr: 4200}
+	audioAbr := ytdlpFormat{FormatID: "140", Abr: 128}
+	if got := optionBitrateKbps(video, &audioAbr); got != 4328 {
+		t.Fatalf("split bitrate = %d, want 4328 (4200+128)", got)
+	}
+
+	// 音轨只有 tbr 时回退到 tbr;两者都没有则只算视频。
+	audioTbr := ytdlpFormat{FormatID: "251", Tbr: 160}
+	if got := optionBitrateKbps(video, &audioTbr); got != 4360 {
+		t.Fatalf("split bitrate with tbr audio = %d, want 4360", got)
+	}
+	if got := optionBitrateKbps(video, &ytdlpFormat{FormatID: "x"}); got != 4200 {
+		t.Fatalf("split bitrate without audio metric = %d, want 4200", got)
+	}
+
+	// 完全缺码率时返回 0(客户端视为不可评估),而不是编一个假数字。
+	if got := optionBitrateKbps(ytdlpFormat{FormatID: "y"}, nil); got != 0 {
+		t.Fatalf("unknown bitrate = %d, want 0", got)
+	}
+}
+
+// 选项 JSON 必须带 bitrateKbps,方便老客户端忽略、新客户端直接消费。
+func TestBuildYouTubePlaybackEmitsBitrate(t *testing.T) {
+	h264 := mkFormat("137", "https://x/1080-video", "mp4", 1080, 30, "avc1.640028", "none", "https")
+	h264.Tbr = 4200
+	audio := mkFormat("140", "https://x/audio-m4a", "m4a", 0, 0, "none", "mp4a.40.2", "https")
+	audio.Abr = 128
+	result := buildYouTubePlayback(ytdlpInfo{ID: "abc12345678", Formats: []ytdlpFormat{h264, audio}})
+	if len(result.Options) != 1 {
+		t.Fatalf("expected 1 option, got %+v", result.Options)
+	}
+	if got := result.Options[0].BitrateKbps; got != 4328 {
+		t.Fatalf("option bitrate = %d, want 4328", got)
+	}
+	raw, err := json.Marshal(result.Options[0])
+	if err != nil {
+		t.Fatalf("marshal option: %v", err)
+	}
+	if !strings.Contains(string(raw), `"bitrateKbps":4328`) {
+		t.Fatalf("option JSON missing bitrateKbps: %s", raw)
+	}
+}
