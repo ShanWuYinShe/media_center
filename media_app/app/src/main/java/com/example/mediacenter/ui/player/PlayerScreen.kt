@@ -85,6 +85,8 @@ fun PlayerScreen(
             posterUrl,
             maxInitialQualityQn,
             initialQualityQn,
+            // 带宽估计跨会话记忆的持久化上下文(起播选档 + 采样回写)。
+            bandwidthContext = LocalContext.current.applicationContext,
         ),
     )
     val state by viewModel.uiState.collectAsStateWithLifecycle()
@@ -166,6 +168,7 @@ fun PlayerScreen(
                     overlayError = state.error,
                     isLoading = state.isLoading,
                     onSelectQuality = viewModel::selectQuality,
+                    onBandwidthSample = viewModel::onBandwidthSample,
                     onSelectPage = viewModel::selectPage,
                     // 播放错误重试必须强制重新解析:5 分钟预取缓存里是同一批失效直链。
                     onRetryResolve = { viewModel.resolvePlayback(forceRefresh = true) },

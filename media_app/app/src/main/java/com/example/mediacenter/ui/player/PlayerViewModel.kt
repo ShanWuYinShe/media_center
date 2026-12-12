@@ -1,9 +1,12 @@
 package com.example.mediacenter.ui.player
 
+import android.content.Context
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
 import com.example.mediacenter.data.ApiException
+import com.example.mediacenter.data.BandwidthHistoryCore
+import com.example.mediacenter.data.BandwidthStore
 import com.example.mediacenter.data.BilibiliApiException
 import com.example.mediacenter.data.MediaRepositoryApi
 import com.example.mediacenter.data.MediaRepositoryHolder
@@ -49,6 +52,14 @@ class PlayerViewModel(
     private val maxInitialQualityQn: Int = Int.MAX_VALUE,
     // 详情页用户手动选定的清晰度:作为起播档位(不受自动选档上限约束)。
     initialQualityQn: Int? = null,
+    // 带宽估计持久化上下文:起播选档要用上次估计,播放中采样后回写。
+    // null 表示不持久化(单元测试)。
+    private val bandwidthContext: Context? = null,
+    // 起播带宽估计种子(Kbit/s):默认从 bandwidthContext 读上次估计;单元测试可直接注入。
+    initialBandwidthEstimateKbps: Long =
+        bandwidthContext?.let { BandwidthStore.load(it) } ?: 0L,
+    // 单调时钟(毫秒):自动切档冷却用;注入便于单测控制冷却窗口,默认用系统单调时钟。
+    private val elapsedRealtimeMs: () -> Long = { android.os.SystemClock.elapsedRealtime() },
 ) : ViewModel() {
     private val _uiState = MutableStateFlow(
         PlayerUiState(
@@ -72,6 +83,13 @@ class PlayerViewModel(
     private var collectionJob: Job? = null
     // 阶段 0 基线:从 ViewModel 创建到首次解析成功/失败,以及每次解析耗时。
     private val createdAtMs = System.currentTimeMillis()
+    // 带宽估计(EMA,Kbit/s):构造时取上次会话的持久化值,播放中采样持续更新。
+    private var estimateKbps: Long = initialBandwidthEstimateKbps.coerceAtLeast(0L)
+    // 用户手动选过清晰度后本次播放不再自动升/降档(避免和用户抢);
+    // 详情页手动选档带入(initialQualityQn != null)即视为手动。
+    private var autoQualitySuspended: Boolean = initialQualityQn != null
+    // 上次自动切档时刻(单调时钟,见 elapsedRealtimeMs);冷却窗口见 AdaptiveQuality。
+    private var lastAutoSwitchAtMs: Long = 0L
 
     init {
         resolvePlayback()
@@ -118,6 +136,14 @@ class PlayerViewModel(
      * 未命中(如 bilibili,每次解析只含当前档一条流)仍按新 qn 重新解析。
      */
     fun selectQuality(qn: Int, forceRefresh: Boolean = false) {
+        // 用户手动选档(清晰度弹窗):本次播放不再自动升/降档,避免刚选完就被改回去。
+        // 系统发起的切档(自动升降档、播放失败降档)走 applyQualitySelection,不置暂停。
+        autoQualitySuspended = true
+        applyQualitySelection(qn, forceRefresh)
+    }
+
+    /** 实际执行选档(手动/自动/降档共用):本地换源优先,未命中按 qn 重新解析。 */
+    private fun applyQualitySelection(qn: Int, forceRefresh: Boolean = false) {
         // 重复点当前档位不重新解析(YouTube 解析虽被服务端缓存,仍是一次网络请求);
         // 但播放失败重试/降档要强制刷新,不能因 qn 相同跳过。
         if (!forceRefresh && qn == currentQn) return
@@ -151,6 +177,8 @@ class PlayerViewModel(
         currentVideoId = video.id
         currentPage = 0
         currentQn = null
+        // 新视频重开自动调档:上一集里用户手动选档的「暂停自动」不跨集生效。
+        autoQualitySuspended = false
         resolvedVideoId = null
         _uiState.value = _uiState.value.copy(
             videoId = video.id,
@@ -204,14 +232,28 @@ class PlayerViewModel(
             // 重排:否则服务端降序结果会让 options.first() 变成最高档,把用户收敛
             // 好的 1080P 悄悄重置成 4K/8K(弱机随即再次卡顿/失败)。
             val tuned = if (qn == null) {
-                PlaybackTuning.preferInitialOption(result, maxInitialQualityQn)
+                // 起播自适应:按上次会话的带宽估计,把「能播的最高档」提到首位(上限仍是
+                // 既有的自动选档上限 maxInitialQualityQn);没有估计/码率时回落到既有的
+                // 上限收敛,行为与改动前完全一致。其余档位保留供菜单切换。
+                val adaptive = AdaptiveQuality.initialOption(
+                    result.options,
+                    estimateKbps,
+                    maxInitialQualityQn,
+                )
+                when {
+                    adaptive == null -> PlaybackTuning.preferInitialOption(result, maxInitialQualityQn)
+                    result.options.firstOrNull()?.url == adaptive.url -> result
+                    else -> result.copy(
+                        options = listOf(adaptive) + result.options.filter { it.url != adaptive.url },
+                    )
+                }
             } else {
                 PlaybackTuning.preferOption(result, qn)
             }
             if (tuned !== result) {
                 AppLog.i(
                     "Player",
-                    "low-end quality cap: ${result.options.firstOrNull()?.qn} -> " +
+                    "initial quality tuned: ${result.options.firstOrNull()?.qn} -> " +
                         "${tuned.options.firstOrNull()?.qn}",
                 )
             }
@@ -255,6 +297,40 @@ class PlayerViewModel(
     }
 
     /**
+     * 播放中的带宽采样(由 PlayerContent 在顺畅播放时每 8s 调用)。
+     *
+     * 决策顺序与 legacy 一致:先更新跨会话估计(用户手动暂停后仍学习,下一集/
+     * 下次起播能用上),再看自动开关;冷却与升/降档阈值、升档缓冲门槛见
+     * [AdaptiveQuality.autoSwitchTarget]。自动切档走内部选择(本地换源优先,
+     * 未命中才按 qn 重新解析),不触发手动暂停。
+     */
+    fun onBandwidthSample(sampleKbps: Long, bufferedMs: Long) {
+        if (sampleKbps <= 0) return
+        estimateKbps = BandwidthHistoryCore.nextEstimate(estimateKbps, sampleKbps)
+        bandwidthContext?.let { BandwidthStore.saveEstimate(it, estimateKbps) }
+        if (autoQualitySuspended) return
+        val result = _uiState.value.playbackResult ?: return
+        val current = result.options.firstOrNull() ?: return
+        if (result.options.size < 2 || current.bitrateKbps <= 0) return
+        val now = elapsedRealtimeMs()
+        val target = AdaptiveQuality.autoSwitchTarget(
+            options = result.options,
+            current = current,
+            estimateKbps = estimateKbps,
+            bufferedMs = bufferedMs,
+            nowMs = now,
+            lastAutoSwitchAtMs = lastAutoSwitchAtMs,
+        ) ?: return
+        lastAutoSwitchAtMs = now
+        AppLog.i(
+            "Player",
+            "auto quality switch qn ${current.qn} -> ${target.qn} " +
+                "(estimate=${estimateKbps}kbps buffered=${bufferedMs}ms)",
+        )
+        applyQualitySelection(target.qn)
+    }
+
+    /**
      * 播放连续失败后的清晰度降级:当前档还有更低档时切过去重试,返回是否已切换。
      *
      * 只在"自动重载一次后仍失败"时由 UI 调用(见 PlayerContent.onPlayerError),
@@ -269,8 +345,9 @@ class PlayerViewModel(
             .filter { it in 1 until activeQn }
             .maxOrNull() ?: return false
         AppLog.i("Player", "playback error fallback: qn $activeQn -> $lower")
-        // 降档同样要从服务端刷新签名地址(旧结果里的直链很可能正是失败原因)。
-        selectQuality(lower, forceRefresh = true)
+        // 降档同样要从服务端刷新签名地址(旧结果里的直链很可能正是失败原因);
+        // 走内部选择而非手动入口:系统降档不暂停后续自动升降档。
+        applyQualitySelection(lower, forceRefresh = true)
         return true
     }
 
@@ -325,6 +402,8 @@ class PlayerViewModelFactory(
     private val initialPosterUrl: String? = null,
     private val maxInitialQualityQn: Int = Int.MAX_VALUE,
     private val initialQualityQn: Int? = null,
+    // 带宽估计持久化上下文(应用上下文):起播读上次估计,采样后回写。
+    private val bandwidthContext: Context? = null,
 ) : ViewModelProvider.Factory {
     @Suppress("UNCHECKED_CAST")
     override fun <T : ViewModel> create(modelClass: Class<T>): T {
@@ -335,6 +414,7 @@ class PlayerViewModelFactory(
             initialPosterUrl = initialPosterUrl,
             maxInitialQualityQn = maxInitialQualityQn,
             initialQualityQn = initialQualityQn,
+            bandwidthContext = bandwidthContext,
         ) as T
     }
 }

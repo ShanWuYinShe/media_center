@@ -6,6 +6,7 @@ import androidx.media3.common.C
 import androidx.media3.common.Player
 import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.upstream.DefaultBandwidthMeter
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.datasource.DefaultHttpDataSource
 import androidx.media3.session.MediaSession
@@ -22,6 +23,7 @@ import com.example.mediacenter.net.BILI_CDN_HEADERS
 class PlaybackService : MediaSessionService() {
 
     private var mediaSession: MediaSession? = null
+    private var bandwidthMeter: DefaultBandwidthMeter? = null
 
     override fun onCreate() {
         super.onCreate()
@@ -42,7 +44,12 @@ class PlaybackService : MediaSessionService() {
         // MediaController 只能传 MediaItem,合流决策因此放在 MediaSource 层。
         val defaultFactory = DefaultMediaSourceFactory(cacheFactory)
             .setLoadErrorHandlingPolicy(CappedLoadErrorHandlingPolicy(maxRetries = 2))
+        // Media3 的 ExoPlayer 接口没有 bandwidthMeter 访问器(2.x 才有),带宽计必须
+        // 自己创建并经 Builder 注入,播放页再经 PlaybackBandwidth 同进程桥读取估计。
+        val meter = DefaultBandwidthMeter.Builder(this).build()
+        bandwidthMeter = meter
         val player = ExoPlayer.Builder(this)
+            .setBandwidthMeter(meter)
             // 起播缓冲调优:默认 bufferForPlayback=2.5s,解析完成后还要再等缓冲才出画;
             // 降到 1.2s 让起播更快,重缓冲阈值降到 3s(配合"连续失败自动降档"兜底,
             // 弱网下优先保证起播,而不是先攒 5s 再播)。
@@ -68,6 +75,7 @@ class PlaybackService : MediaSessionService() {
             .setHandleAudioBecomingNoisy(true)
             .setMediaSourceFactory(PlaybackMediaSourceFactory(defaultFactory))
             .build()
+        PlaybackBandwidth.attach(meter)
         mediaSession = MediaSession.Builder(this, player).build()
         AppLog.i("Player", "PlaybackService created")
     }
@@ -87,6 +95,8 @@ class PlaybackService : MediaSessionService() {
     }
 
     override fun onDestroy() {
+        bandwidthMeter?.let { PlaybackBandwidth.detach(it) }
+        bandwidthMeter = null
         mediaSession?.let { session ->
             session.player.release()
             session.release()
