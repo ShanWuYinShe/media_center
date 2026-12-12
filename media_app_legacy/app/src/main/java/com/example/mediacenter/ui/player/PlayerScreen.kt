@@ -162,6 +162,8 @@ internal fun MainActivity.renderPlayer(state: MediaUiState) {
             )
                 .setLoadErrorHandlingPolicy(playbackLoadErrorHandlingPolicy)
             builtPlayer = ExoPlayer.Builder(this)
+                // 交给自建带宽计:自适应升/降档要读它的估计值(ExoPlayer 接口不暴露)。
+                .setBandwidthMeter(playbackBandwidthMeter)
                 // 起播缓冲调优:默认 bufferForPlayback=2.5s,老盒子解析完还要再等缓冲;
                 // 降到 1.2s 起播、重缓冲 3s(min/max 仍 15s/50s),优先保证"点了就出画"。
                 .setLoadControl(

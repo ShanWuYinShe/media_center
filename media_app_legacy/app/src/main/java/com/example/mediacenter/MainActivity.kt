@@ -174,6 +174,11 @@ class MainActivity : ComponentActivity() {
     internal var playbackStabilityRunnable: Runnable? = null
     // 播放中周期性带宽采样(自适应升/降档),见 PlayerManager.scheduleBandwidthSampling。
     internal var bandwidthSamplingRunnable: Runnable? = null
+    // ExoPlayer 2.x 的 ExoPlayer 接口不暴露带宽计,必须自己建一个交给 Builder,
+    // 采样时读它的 bitrateEstimate(全 Activity 复用,退出播放不销毁)。
+    internal val playbackBandwidthMeter: com.google.android.exoplayer2.upstream.DefaultBandwidthMeter by lazy {
+        com.google.android.exoplayer2.upstream.DefaultBandwidthMeter.Builder(applicationContext).build()
+    }
     internal val pendingTextUpdates = WeakHashMap<TextView, String>()
     // 系统诊断弹窗触发:焦点已在最左分类时连续按左键的次数,达 5 次触发弹窗。
     internal var leftEdgePressCount = 0
