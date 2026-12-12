@@ -11,8 +11,10 @@ import androidx.core.content.edit
 object BandwidthHistoryCore {
     // 指数滑动平均权重:新样本占 40%,避免单次抖动把估计拉飞。
     private const val ALPHA = 0.4
-    // 低于 200Kbit/s 的样本视为无效(链路上限/测量噪声),不参与估计。
-    const val MIN_USABLE_KBPS = 200L
+    // 低于 50Kbit/s 的样本视为无效(测量噪声/暂停时的空转估计),不参与估计。
+    // 门槛不能太高:弱网(实测出口 ~30KB/s)下带宽计会给出几百甚至几十 Kbit/s 的
+    // 估计,门槛 200 会让「正需要自适应的场景」恰好没有样本。
+    const val MIN_USABLE_KBPS = 50L
 
     /** 新估计 = 旧估计*(1-ALPHA) + 样本*ALPHA;首次(旧值<=0)直接取样本。 */
     fun nextEstimate(previousKbps: Long, sampleKbps: Long): Long {
