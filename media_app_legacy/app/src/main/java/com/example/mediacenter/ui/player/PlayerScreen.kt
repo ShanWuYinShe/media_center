@@ -289,6 +289,10 @@ internal fun MainActivity.renderPlayer(state: MediaUiState) {
                     }
                 })
                 prepare()
+                // 带宽采样从「准备播放」就开始,而不是等 STATE_READY:弱网首播可能
+                // 长时间在缓冲、始终不 READY,只在 READY 启动采样会让首帧前后
+                // 一个样本都不产生,起播自适应永远拿不到估计(设备实测踩到)。
+                scheduleBandwidthSampling()
             }
             player = builtPlayer
             currentPlayerUrl = playbackUrl
