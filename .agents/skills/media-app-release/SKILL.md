@@ -69,7 +69,7 @@ minSdk 以 `media_app/app/build.gradle.kts`、`media_app_legacy/app/build.gradle
 
 - **优先真机**：有合格 TV 真机就必须用真机，不要再起模拟器。
 - **普通手机真机不能替代 TV 形态项**：焦点/D-pad 导航、遥控器交互、Leanback 布局与遥控可操作性必须在 TV 设备上验证（`adb shell input keyevent` 只能发按键事件，验证不了遥控体验与 TV 形态）；手机真机只能覆盖与形态无关的项（APK 安装/启动、网络与解析链路、OTA 安装器流程），能否替代按当次走查项逐条判断，拿不准按「需 TV」处理。
-- **记录**：走查记录与 PR 证据写明设备型号 + 系统版本 + serial（Windows AVD 写 AVD 名，现查：`ssh liyou@<REMOTE_WIN_HOST> '"C:\Users\liyou\dsh\android\sdk\emulator\emulator.exe" -list-avds'`）。
+- **记录**：走查记录与 PR 证据写明设备型号 + 系统版本 + serial（Windows AVD 写 AVD 名，现查：`ssh liyou@<REMOTE_WIN_HOST>（经 `WIN_HOST` 环境变量传入，实际值见 `local-environment` 与 `~/work/dogod/notes/remote-host-address.md`） '"C:\Users\liyou\dsh\android\sdk\emulator\emulator.exe" -list-avds'`）。
 - **真机数据安全**：OTA 自更新、卸载重装、换签名都会清应用数据，动用户日常机前先确认；只做只读核验时不安装/不卸载。
 
 ### 取 APK 与核对（防装错变体）
