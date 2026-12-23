@@ -2,7 +2,7 @@
 
 合规公开视频媒体中心：Android TV 客户端（`media_app`）+ Go 聚合后端（`media_server`）+ 独立点播解析服务（`vod_extractor`，为 `youtube` provider 提供播放直链解析）。
 
-通用约束（Git 规范、Commit 格式、验证流程、工具链偏好、JDK 配置、Docker 等）以全局 `~/AGENTS.md` 为准（真身在 `~/.agents/AGENTS.md`；Codex、DSH 各有专属全局文件并在开头指针到该真身），本文件只做项目特有补充，不得放宽或违背全局约束。
+通用约束（Git 规范、Commit 格式、验证流程、工具链偏好、JDK 配置、Docker 等）以全局 `~/AGENTS.md` 为准（真身在 `~/.agents/AGENTS.md`；DSH 另有 `~/.dsh/AGENTS.md` 增量），本文件只做项目特有补充，不得放宽或违背全局约束。
 
 本目录是 `media_center` 仓库（`ShanWuYinShe/media_center`）。
 
