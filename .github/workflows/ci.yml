@@ -166,40 +166,60 @@ jobs:
       - name: 版本钉一致性检查
         run: bash scripts/check-version-pins.sh
 
-      - name: compose 渲染校验并构建三镜像（不推送，带 BuildKit 跨运行缓存）
+      - name: 导出构建版本
         run: |
-          set -euo pipefail
-          set -a
-          . deploy/versions.env
-          set +a
-          export IMAGE_TAG=ci-check
-          export MEDIA_IPV6=2001:db8::1
-          docker compose -f deploy/docker-compose.yml config -q
-          docker buildx build --load \
-            --tag "media-nginx:${IMAGE_TAG}" \
-            --build-arg "NGINX_VERSION=${NGINX_VERSION}" \
-            --build-arg "APK_MIRROR=${APK_MIRROR:-mirrors.aliyun.com}" \
-            --cache-from type=gha,scope=media-center-nginx \
-            --cache-to type=gha,mode=max,scope=media-center-nginx \
-            deploy/nginx
-          docker buildx build --load \
-            --tag "media-server:${IMAGE_TAG}" \
-            --build-arg "GO_VERSION=${GO_VERSION}" \
-            --build-arg "ALPINE_VERSION=${ALPINE_VERSION}" \
-            --build-arg "GIT_VERSION=${GIT_VERSION:-dev}" \
-            --cache-from type=gha,scope=media-center-server \
-            --cache-to type=gha,mode=max,scope=media-center-server \
-            media_server
-          docker buildx build --load \
-            --tag "media-vod-extractor:${IMAGE_TAG}" \
-            --build-arg "PYTHON_VERSION=${PYTHON_VERSION}" \
-            --build-arg "YT_DLP_VERSION=${YT_DLP_VERSION}" \
-            --build-arg "DENO_VERSION=${DENO_VERSION}" \
-            --build-arg "BGUTIL_POT_VERSION=${BGUTIL_POT_VERSION}" \
-            --build-arg "GIT_VERSION=${GIT_VERSION:-dev}" \
-            --cache-from type=gha,scope=media-center-vod-extractor \
-            --cache-to type=gha,mode=max,scope=media-center-vod-extractor \
-            vod_extractor
+          grep -E '^[A-Z0-9_]+=' deploy/versions.env >> "${GITHUB_ENV}"
+          echo "IMAGE_TAG=ci-check" >> "${GITHUB_ENV}"
+          echo "MEDIA_IPV6=2001:db8::1" >> "${GITHUB_ENV}"
+
+      - name: compose 渲染校验
+        run: docker compose -f deploy/docker-compose.yml config -q
+
+      - name: Build nginx image
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: deploy/nginx
+          file: deploy/nginx/Dockerfile
+          push: false
+          load: true
+          tags: media-nginx:ci-check
+          build-args: |
+            NGINX_VERSION=${{ env.NGINX_VERSION }}
+            APK_MIRROR=mirrors.aliyun.com
+          cache-from: type=gha,scope=media-center-nginx
+          cache-to: type=gha,mode=max,scope=media-center-nginx
+
+      - name: Build media server image
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: media_server
+          file: media_server/Dockerfile
+          push: false
+          load: true
+          tags: media-server:ci-check
+          build-args: |
+            GO_VERSION=${{ env.GO_VERSION }}
+            ALPINE_VERSION=${{ env.ALPINE_VERSION }}
+            GIT_VERSION=dev
+          cache-from: type=gha,scope=media-center-server
+          cache-to: type=gha,mode=max,scope=media-center-server
+
+      - name: Build VOD extractor image
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: vod_extractor
+          file: vod_extractor/Dockerfile
+          push: false
+          load: true
+          tags: media-vod-extractor:ci-check
+          build-args: |
+            PYTHON_VERSION=${{ env.PYTHON_VERSION }}
+            YT_DLP_VERSION=${{ env.YT_DLP_VERSION }}
+            DENO_VERSION=${{ env.DENO_VERSION }}
+            BGUTIL_POT_VERSION=${{ env.BGUTIL_POT_VERSION }}
+            GIT_VERSION=dev
+          cache-from: type=gha,scope=media-center-vod-extractor
+          cache-to: type=gha,mode=max,scope=media-center-vod-extractor
 
       - name: Cloudflare 取段脚本自检（include 必然生成）
         run: |
