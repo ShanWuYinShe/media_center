@@ -32,7 +32,7 @@ App 只配置 `MEDIA_SERVER_URL` 一个服务端地址，不关心服务端部�
   - `Media Server (Go)`：gofmt、go vet、go build、`go test -race -count=1 ./...`。
   - `VOD Extractor (Python)`：`py_compile`、ruff 0.16.8、unittest。
   - `Media App (Android)`：normal 与 legacy 均编译 `assembleDebug` + `assembleRelease`（R8/资源压缩问题在 PR 阶段暴露）、`testDebugUnitTest`（normal 与 legacy）、`lintDebug`（normal）；release APK 作为 CI artifact 保留 7 天，供 TV 真机走查（未注入令牌、临时 debug 签名，不可发版）。
-- CI 覆盖不到、必须本地/真机验证的：Android TV 安装与 UI 走查（**TV 真机优先**，无合格 TV 真机才用模拟器：设备选择判据见 skill `android-emulator-debug` 与 `media-app-release`「设备选择」；APK 部署与 TV UI/UX 约定见 `media_app/AGENTS.md` 与 skill `media-app-release`/`media-app-tv-ui`）；youtube 播放解析的真实链路依赖服务器 cookies/PO Token，CI 只跑单测，改动该链路时需在服务器侧实测（见 `vod_extractor/AGENTS.md`）。
+- CI 覆盖不到、必须本地/真机验证的：Android TV 安装与 UI 走查（**TV 真机优先**，无合格 TV 真机才用模拟器：设备选择判据见 skill `android-emulator-debug` 与 `media-app-release`「设备选择」；APK 部署见 `media-app-release`，视觉与交互以当前 Figma 设计稿为准）；youtube 播放解析的真实链路依赖服务器 cookies/PO Token，CI 只跑单测，改动该链路时需在服务器侧实测（见 `vod_extractor/AGENTS.md`）。
 - 镜像构建：CI 有 `deploy-images` job 构建三镜像冒烟（不推送）并跑版本钉一致性检查；`deploy/` 生产镜像仍由部署服务器 `make build` 构建（交付链路，不是开发机本地验证），本地不做 `docker build`。
 - 发版/发布门禁：发版与上线是一体的收尾动作，tag 发完必须把服务端也切到同一版本才算完成——APK 由 GitHub Actions 在 tag 上构建并自动部署到更新通道（见下节）；`media_server`/`vod_extractor`/nginx 有改动时在部署服务器执行 `make build && make up nginx media_server vod_extractor bgutil_pot`，并以「`/healthz` 的 version == 新 tag」和「四个容器镜像 tag 均为新 tag」两项实证复核（命令见 `deploy/README.md`「发版即上线」）。
 
@@ -50,7 +50,7 @@ App 只配置 `MEDIA_SERVER_URL` 一个服务端地址，不关心服务端部�
 
 ## media_app（详见 media_app/AGENTS.md 与 skill）
 
-构建、版本号（git tag 驱动）、APK 部署与 TV UI/UX 设计约定以 `media_app/AGENTS.md` 为唯一维护处。其中发版流程另见 skill media-app-release，TV UI/UX 约定另见 skill media-app-tv-ui。
+构建、版本号（git tag 驱动）与 APK 部署约束以 `media_app/AGENTS.md` 为唯一维护处；发版流程见 skill `media-app-release`，视觉与交互设计以当前 Figma 设计稿为准。
 
 ## media_server（详见 media_server/AGENTS.md 与 skill）
 
