@@ -327,7 +327,7 @@ func main() {
 const apiTimeout = 75 * time.Second
 
 // apiV1Prefix 是独立站(media.chaoset.com)部署的对外规范业务前缀
-// (web-service-conventions:业务接口一律 /api/v1/)。内部路由仍以 /api 书写,
+// (业务接口统一位于 /api/v1/)。内部路由仍以 /api 书写,
 // 入口处把 /api/v1/xxx 归一为 /api/xxx;旧 /api/xxx 保留为过渡期废弃别名
 // (workwork nginx 反代与存量 App 在用),客户端全量切换后一并移除。
 const apiV1Prefix = "/api/v1"

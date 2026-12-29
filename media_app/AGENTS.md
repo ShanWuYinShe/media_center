@@ -31,10 +31,6 @@ tag 驱动版本号、双变体 APK 构建与 manifest 部署流程见 skill med
 
 正式发版统一由 GitHub Actions 完成：push `vX.Y.Z` tag → `.github/workflows/release-app.yml` 构建 normal + legacy release APK、发布 GitHub Release、可选自动部署到服务器；本地 `assembleRelease` 只用于调试。发版 secrets、签名与自动部署配置见仓库根 AGENTS.md「APK 发版（GitHub Actions）」。
 
-## TV UI/UX 设计约定（详见 skill media-app-tv-ui）
-
-TV 交互与视觉约定见 skill media-app-tv-ui。
-
 ## 技术栈与服务端地址
 
 - Compose + TV Material + Media3 ExoPlayer；网络：OkHttp；序列化：kotlinx-serialization；图片：Coil。

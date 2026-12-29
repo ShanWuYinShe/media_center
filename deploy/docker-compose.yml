@@ -1,4 +1,4 @@
-# media 站编排：media.chaoset.com 独立站（web-service-conventions）。
+# media 站编排：media.chaoset.com 独立站。
 # 三服务自洽：nginx（边缘，公网 IPv6 经 ipvlan 直连）+ media_server + vod_extractor。
 # 与 workwork 聚合栈零互通：独立 bridge、独立数据目录、独立版本（versions.env）。
 #
