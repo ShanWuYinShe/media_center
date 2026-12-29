@@ -5,7 +5,7 @@ description: media_app TV 界面专属设计约定：Apple TV 视觉基线、焦
 
 # media_app TV UI/UX 设计约定（项目专属）
 
-**通用约束**（可操作面积、长文本截断、图标与无障碍、系统级返回、焦点切换与焦点态语义）**见用户级 skill `mobile-ui-conventions`，本文件不复述**；以下只记本项目特有的视觉与交互设计。
+以下只记本项目特有的视觉与交互设计。
 
 - **Apple TV 视觉基线**：OLED 深色背景、玻璃灰卡片、Apple Blue 作为**唯一强调色**；文字层级保持 Primary/Secondary/Tertiary 灰阶，不新增不一致的强调色。
 - **TV 焦点态**：统一用 `ui/components` 的 `TvActionButton` / `TvChip` / `TvDialogButton` / `TvIconButton`（Apple Blue + `FocusBorder` #E5E5EA 2dp 外框 + 1.04x）；海报卡用 `VideoCard` 的 focusedBorder（3dp）。`selected` 用暗蓝，只表达当前分类/选项，**不应强过焦点态**。
