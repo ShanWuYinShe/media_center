@@ -1,0 +1,19 @@
+services:
+  nginx:
+    build:
+      cache_from:
+        - type=gha,scope=media-center-nginx
+      cache_to:
+        - type=gha,mode=max,scope=media-center-nginx
+  media_server:
+    build:
+      cache_from:
+        - type=gha,scope=media-center-server
+      cache_to:
+        - type=gha,mode=max,scope=media-center-server
+  vod_extractor:
+    build:
+      cache_from:
+        - type=gha,scope=media-center-vod-extractor
+      cache_to:
+        - type=gha,mode=max,scope=media-center-vod-extractor
